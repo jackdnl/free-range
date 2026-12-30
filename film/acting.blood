@@ -1,0 +1,152 @@
+/// How the egg moves. It has no face, so everything it feels is a lean, a tremble or a hop.
+namespace bloodshot.free_range
+
+/// Rolling the egg over its blunt end by `lean`: how far its middle has travelled sideways, and its height.
+priv fn rocking(lean: f32) -> (f32, f32) {
+    let want = std.f32.abs(lean)
+    let arc = 0.0f32
+    let (r0, y0) = egg_profile(0.0)
+    let pr = r0
+    let py = y0
+    let n: u32 = 400
+    for i in 1u32..=n {
+        let a = std.f32.PI * i.to_f32() / n.to_f32()
+        let (r, y) = egg_profile(a)
+        let k = egg_normal(std.f32.min(a, 3.1414), 0.0)
+        let beta = std.f32.atan2(k.x, -k.y)
+        let ds = std.f32.sqrt((r - pr) * (r - pr) + (y - py) * (y - py))
+        if beta >= want || i == n {
+            let c = std.f32.cos(want)
+            let s = std.f32.sin(want)
+            let run = arc + ds * 0.5 - r * c - y * s
+            return (if lean < 0.0 { -run } else { run }, r * s - y * c)
+        }
+        arc += ds
+        pr = r
+        py = y
+    }
+    (0.0, EGG_HALF)
+}
+
+/// Unit vector along the counter: 0 is +X, a quarter turn is +Z.
+@inline
+priv fn heading(a: f32) -> bloodshot.V3 { v(std.f32.cos(a), 0.0, std.f32.sin(a)) }
+
+/// The egg on its blunt end. `foot` is the spot it touches when upright; it leans `lean` towards `way` and is spun `twist` about itself.
+priv fn standing(foot: bloodshot.V3, way: bloodshot.V3, lean: f32, twist: f32) -> bloodshot.Transform3D {
+    let (run, tall) = rocking(lean)
+    let turn = spin(v(way.z, 0.0, -way.x), lean).compose(spin(v(0.0, 1.0, 0.0), twist))
+    placed(foot.add(way.mul(run)).add(v(0.0, tall, 0.0)), turn)
+}
+
+/// A quick move that lands a touch too far and settles, from 0 to 1 over `x` in 0..1.
+priv fn snap(x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let q = x - 1.0
+    1.0 + 2.4 * q * q * q + 1.4 * q * q
+}
+
+/// Damped rocking after a knock: `t` seconds later, `hz` swings per second, fading over `fade` seconds.
+priv fn wobble(t: f32, hz: f32, fade: f32) -> f32 {
+    if t < 0.0 { 0.0 } else { std.f32.exp(-t / fade) * std.f32.sin(TAU * hz * t) }
+}
+
+/// A frightened shiver.
+priv fn shiver(t: f32, seed: f32) -> f32 {
+    0.55 * std.f32.sin(t * 61.0 + seed) + 0.30 * std.f32.sin(t * 87.0 + seed * 2.1) + 0.15 * std.f32.sin(t * 143.0 + seed * 3.3)
+}
+
+/// Sneaking on a tune: one waddling step lands on every onset in `beats`, from foot to foot, from `from` to `to`.
+/// Between steps it stands still, leaning, listening.
+priv fn sneak(from: bloodshot.V3, to: bloodshot.V3, beats: [f32], t: f32, lean: f32) -> bloodshot.Transform3D {
+    let n = beats.len
+    let swing: f32 = 0.150
+    let done = 0.0f32
+    let tilt = 0.0f32
+    let hop = 0.0f32
+    let twist = 0.0f32
+    for k in 0u64..n {
+        let x = ramp(beats[k] - swing * 0.80, beats[k] + swing * 0.20, t)
+        if x <= 0.0 { break }
+        let side = if k % 2u64 == 0u64 { 1.0f32 } else { -1.0 }
+        let s = snap(x)
+        tilt = if k == 0u64 { side * s } else { mix(-side, side, s) }
+        hop = 4.0 * x * (1.0 - x)
+        twist = if k == 0u64 { side * s } else { mix(-side, side, s) }
+        done = (k.to_f32() + soft(0.0, 1.0, x)) / n.to_f32()
+        if k == n - 1u64 {
+            // The last step brings it upright again.
+            let rest = t - beats[k] - 0.12
+            if rest > 0.0 { tilt = side * std.f32.exp(-rest / 0.16) * std.f32.cos(TAU * 3.1 * rest) }
+        }
+    }
+    let go = to.sub(from)
+    let along = go.unit()
+    let across_it = v(-along.z, 0.0, along.x)
+    let foot = from.add(go.mul(done))
+    let p = standing(foot, across_it, tilt * lean, twist * 0.38)
+    let ahead = spin(across_it, -0.05 - 0.05 * hop)
+    placed(p.origin.add(v(0.0, 0.0045 * hop, 0.0)), ahead.compose(bloodshot.Transform3D { origin: v(0.0, 0.0, 0.0), ..p }))
+}
+
+/// A hop from `a` to `b` that peaks `high` above the higher end, `x` in 0..1.
+priv fn leap(a: bloodshot.V3, b: bloodshot.V3, high: f32, x: f32) -> bloodshot.V3 {
+    let u = std.f32.clamp(x, 0.0, 1.0)
+    let top = std.f32.max(a.y, b.y) + high
+    // Free fall through the three heights.
+    let up = std.f32.sqrt(top - a.y)
+    let down = std.f32.sqrt(std.f32.max(top - b.y, 0.0))
+    let k = u * (up + down) - up
+    let p = a.lerp(b, u)
+    v(p.x, top - k * k, p.z)
+}
+
+/// The egg rolling on its side towards `along` (a heading), after `far` metres. `yaw` lets its axis swing.
+priv fn rolling(p: bloodshot.V3, along: f32, far: f32, yaw: f32, lift: f32) -> bloodshot.Transform3D {
+    let axis = heading(along + std.f32.PI * 0.5 + yaw)
+    // On its side the egg rests on its widest ring; its pointed end dips by a few degrees.
+    let lay = bloodshot.Transform3D.align_y(v(0.0, 0.0, 0.0), axis.add(v(0.0, -0.075, 0.0)))
+    let turn = spin(v(0.0, 1.0, 0.0), far / EGG_WIDE)
+    placed(v(p.x, p.y + EGG_WIDE + lift, p.z), lay.compose(turn))
+}
+
+/// Keyframed value: Catmull-Rom through `(time, value)` pairs, held at both ends.
+priv fn track(keys: [(f32, f32)], t: f32) -> f32 {
+    let n = keys.len
+    if t <= keys[0].0 { return keys[0].1 }
+    if t >= keys[n - 1u64].0 { return keys[n - 1u64].1 }
+    let k: u64 = 0
+    while k + 2u64 < n && t > keys[k + 1u64].0 { k += 1u64 }
+    let (t1, b) = keys[k]
+    let (t2, c) = keys[k + 1u64]
+    let (t0, a) = keys[if k == 0u64 { 0u64 } else { k - 1u64 }]
+    let (t3, d) = keys[std.num.min<u64>(k + 2u64, n - 1u64)]
+    let h = t2 - t1
+    let x = (t - t1) / h
+    let m1 = if k == 0u64 { 0.0f32 } else { (c - a) / (t2 - t0) * h }
+    let m2 = if k + 2u64 >= n { 0.0f32 } else { (d - b) / (t3 - t1) * h }
+    let x2 = x * x
+    let x3 = x2 * x
+    (2.0 * x3 - 3.0 * x2 + 1.0) * b + (x3 - 2.0 * x2 + x) * m1 + (3.0 * x2 - 2.0 * x3) * c + (x3 - x2) * m2
+}
+
+/// The same through points.
+priv fn path(keys: [(f32, bloodshot.V3)], t: f32) -> bloodshot.V3 {
+    let xs: Vec<(f32, f32)> = []
+    let ys: Vec<(f32, f32)> = []
+    let zs: Vec<(f32, f32)> = []
+    for (k, p) in keys {
+        xs.push((k, p.x))
+        ys.push((k, p.y))
+        zs.push((k, p.z))
+    }
+    v(track(xs.view_of(), t), track(ys.view_of(), t), track(zs.view_of(), t))
+}
+
+test "free_range.acting: an upright egg stands its half length high and a leaning one stays on the table" {
+    let (run, tall) = rocking(0.0)
+    assert std.f32.abs(run) < 0.0005 && std.f32.abs(tall - EGG_HALF) < 0.0003
+    let (_, side) = rocking(std.f32.PI * 0.5)
+    assert std.f32.abs(side - EGG_WIDE) < 0.0006
+}

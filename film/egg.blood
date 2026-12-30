@@ -1,0 +1,222 @@
+/// The hero: a brown hen's egg, 57 mm long. Its shape, its skin, and the pieces it breaks into.
+///
+/// In its own space the blunt end points down -Y and the pointed end up +Y.
+namespace bloodshot.free_range
+
+priv const EGG_HALF: f32 = 0.0285
+priv const EGG_WIDE: f32 = 0.02256
+priv const SHELL_THICK: f32 = 0.00042
+
+/// Distance from the axis and height at `a`, from 0 at the blunt end to PI at the pointed end.
+@inline
+priv fn egg_profile(a: f32) -> (f32, f32) {
+    let c = -std.f32.cos(a)
+    (EGG_WIDE * std.f32.sin(a) * (1.0 - 0.17 * c - 0.04 * c * c), EGG_HALF * c)
+}
+
+priv fn egg_normal(a: f32, f: f32) -> bloodshot.V3 {
+    let s = std.f32.sin(a)
+    let c = -std.f32.cos(a)
+    let g = 1.0 - 0.17 * c - 0.04 * c * c
+    let dr = EGG_WIDE * (-c * g + s * s * (-0.17 - 0.08 * c))
+    let n = v(EGG_HALF * s, -dr, 0.0).unit()
+    v(n.x * std.f32.cos(f), n.y, n.x * std.f32.sin(f))
+}
+
+/// A point on the shell, `out` metres outside it.
+priv fn egg_point(a: f32, f: f32, out: f32) -> bloodshot.V3 {
+    let (r, y) = egg_profile(a)
+    v(r * std.f32.cos(f), y, r * std.f32.sin(f)).add(egg_normal(a, f).mul(out))
+}
+
+/// Height of the shell above its blunt end, `r` from the axis.
+priv fn egg_under(r: f32) -> f32 {
+    let c: f32 = -1.0
+    for _ in 0u32..6u32 {
+        let s = std.f32.min(r / (EGG_WIDE * (1.0 - 0.17 * c - 0.04 * c * c)), 0.999)
+        c = -std.f32.sqrt(1.0 - s * s)
+    }
+    EGG_HALF * (1.0 + c)
+}
+
+/// The lowest point of the egg in pose `e`.
+priv fn lowest(e: bloodshot.Transform3D) -> bloodshot.V3 {
+    let slant = v(0.0, -1.0, 0.0).add(e.y.mul(e.y.y))
+    let side = if slant.length() < 0.0001 { e.x } else { slant.unit() }
+    let best = e.origin
+    for i in 0u32..=360u32 {
+        let (r, y) = egg_profile(std.f32.PI * i.to_f32() / 360.0)
+        let p = e.origin.add(e.y.mul(y)).add(side.mul(r))
+        if p.y < best.y { best = p }
+    }
+    best
+}
+
+/// Height of the egg's middle above a table when its axis leans `lean` radians from upright, blunt end down.
+priv fn egg_rest(lean: f32) -> f32 {
+    let deepest = 0.0f32
+    for i in 0u32..=180u32 {
+        let (r, y) = egg_profile(std.f32.PI * i.to_f32() / 180.0)
+        deepest = std.f32.min(deepest, y * std.f32.cos(lean) - r * std.f32.abs(std.f32.sin(lean)))
+    }
+    -deepest
+}
+
+priv fn egg_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    egg_band(mut m, 0.0, { _f => 0.0 }, { _f => std.f32.PI }, 220u32, 128u32, false)
+    m
+}
+
+/// One skin of shell between two edges, `out` metres off the true surface.
+priv fn egg_band(mut m: bloodshot.Mesh3D, out: f32, from: f32 -> f32, to: f32 -> f32, around: u32, along: u32, inward: bool) {
+    let base = m.positions.len()
+    for i in 0u32..=around {
+        let u = i.to_f32() / around.to_f32()
+        let f = u * TAU
+        let a0 = from(if i == around { 0.0 } else { f })
+        let a1 = to(if i == around { 0.0 } else { f })
+        for j in 0u32..=along {
+            let a = mix(a0, a1, j.to_f32() / along.to_f32())
+            let n = egg_normal(a, f)
+            m.vertex(egg_point(a, f, out), if inward { n.mul(-1.0) } else { n }, u, a / std.f32.PI)
+        }
+    }
+    let row = along.to_u64() + 1u64
+    for i in 0u64..around.to_u64() {
+        for j in 0u64..along.to_u64() {
+            let p = base + i * row + j
+            let q = p + row
+            if inward {
+                m.triangle(p, q, p + 1u64)
+                m.triangle(q, q + 1u64, p + 1u64)
+            } else {
+                m.triangle(p, p + 1u64, q)
+                m.triangle(q, p + 1u64, q + 1u64)
+            }
+        }
+    }
+}
+
+/// The broken edge that joins the outside to the inside, at `edge`.
+priv fn egg_rim(mut m: bloodshot.Mesh3D, edge: f32 -> f32, around: u32, flip: bool) {
+    let base = m.positions.len()
+    for i in 0u32..=around {
+        let u = i.to_f32() / around.to_f32()
+        let f = u * TAU
+        let a = edge(if i == around { 0.0 } else { f })
+        let up = egg_point(a + 0.01, f, 0.0).sub(egg_point(a - 0.01, f, 0.0)).unit().mul(if flip { -1.0 } else { 1.0 })
+        m.vertex(egg_point(a, f, 0.0), up, u, a / std.f32.PI)
+        m.vertex(egg_point(a, f, -SHELL_THICK), up, u, a / std.f32.PI)
+    }
+    for i in 0u64..around.to_u64() {
+        let p = base + i * 2u64
+        if flip {
+            m.triangle(p, p + 2u64, p + 1u64)
+            m.triangle(p + 1u64, p + 2u64, p + 3u64)
+        } else {
+            m.triangle(p, p + 1u64, p + 2u64)
+            m.triangle(p + 1u64, p + 3u64, p + 2u64)
+        }
+    }
+}
+
+/// Height of tooth `k` of a crack, repeating every `count` teeth.
+@inline
+priv fn tooth(seed: u32, k: u32, count: u32) -> f32 { jolt(seed, k % count) * (if k % 2u32 == 0u32 { 1.0 } else { 0.55 }) }
+
+/// A jagged crack around the egg at about `middle`, the same for both halves it parts.
+priv fn crack_line(f: f32, middle: f32, teeth: u32, depth: f32, seed: u32) -> f32 {
+    let x = f / TAU * teeth.to_f32()
+    let i = std.f32.floor(x).to_u32()
+    let y = x * 5.0
+    let j = std.f32.floor(y).to_u32()
+    let fine = mix(tooth(seed + 9u32, j, teeth * 5u32), tooth(seed + 9u32, j + 1u32, teeth * 5u32), y - j.to_f32())
+    middle + depth * (mix(tooth(seed, i, teeth), tooth(seed, i + 1u32, teeth), x - i.to_f32()) + 0.22 * fine)
+}
+
+/// Half an eggshell with real thickness: the outside, the inside, and the broken rim between them.
+priv struct Halves { blunt_out: bloodshot.Mesh3D, blunt_in: bloodshot.Mesh3D, sharp_out: bloodshot.Mesh3D, sharp_in: bloodshot.Mesh3D }
+
+priv fn split_egg(middle: f32, teeth: u32, depth: f32, seed: u32) -> Halves {
+    let around: u32 = 480
+    let h = Halves { blunt_out: bloodshot.Mesh3D {}, blunt_in: bloodshot.Mesh3D {}, sharp_out: bloodshot.Mesh3D {}, sharp_in: bloodshot.Mesh3D {} }
+    egg_band(mut h.blunt_out, 0.0, { _f => 0.0 }, { f => crack_line(f, middle, teeth, depth, seed) }, around, 72u32, false)
+    egg_band(mut h.blunt_in, -SHELL_THICK, { _f => 0.0 }, { f => crack_line(f, middle, teeth, depth, seed) }, around, 72u32, true)
+    egg_rim(mut h.blunt_in, { f => crack_line(f, middle, teeth, depth, seed) }, around, false)
+    egg_band(mut h.sharp_out, 0.0, { f => crack_line(f, middle, teeth, depth, seed) }, { _f => std.f32.PI }, around, 72u32, false)
+    egg_band(mut h.sharp_in, -SHELL_THICK, { f => crack_line(f, middle, teeth, depth, seed) }, { _f => std.f32.PI }, around, 72u32, true)
+    egg_rim(mut h.sharp_in, { f => crack_line(f, middle, teeth, depth, seed) }, around, true)
+    h
+}
+
+/// Bumps of the shell in metres: orange peel, fine grain and pores.
+priv fn shell_relief(n: bloodshot.Noise, p: bloodshot.V3) -> f32 {
+    let q = p.mul(1000.0)
+    let peel = n.simplex3(q.x * 0.9, q.y * 0.9, q.z * 0.9).value * 0.0000050
+    let grain = n.simplex3(q.x * 3.1 + 7.0, q.y * 3.1, q.z * 3.1).value * 0.0000022
+    let pore = n.worley3(q.x * 1.25, q.y * 1.25, q.z * 1.25).f1.value
+    peel + grain - 0.0000085 * (1.0 - soft(0.05, 0.24, pore))
+}
+
+/// Painted skin of a brown egg: warm mottling, freckles denser at the blunt end, chalk dots, pores and an uneven sheen.
+priv fn egg_skin(mut g: bloodshot.Geometry3D, seed: u32, tone: bloodshot.V3, freckles: f32) -> bloodshot.Material3D fails { bloodshot.Error } {
+    let w: u32 = 2048
+    let h: u32 = 1024
+    let n = bloodshot.Noise { seed }
+    let colour = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    let bump = Vec.with_capacity<u8>((w * h * 8u32).to_u64())
+    let sheen = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    for row in 0u32..h {
+        // Rows run top-down, v runs bottom-up.
+        let a = std.f32.PI * std.f32.clamp(1.0 - (row.to_f32() + 0.5) / h.to_f32(), 0.0005, 0.9995)
+        let blunt = 1.0 - a / std.f32.PI
+        for col in 0u32..w {
+            let f = TAU * (col.to_f32() + 0.5) / w.to_f32()
+            let p = egg_point(a, f, 0.0)
+            let q = p.mul(1000.0)
+            let cloud = n.simplex3(q.x * 0.045, q.y * 0.045, q.z * 0.045).value
+            let patch = n.simplex3(q.x * 0.22 + 31.0, q.y * 0.22, q.z * 0.22).value
+            let fine = n.simplex3(q.x * 1.7, q.y * 1.7, q.z * 1.7).value
+            let shade = 1.0 + 0.10 * cloud + 0.050 * patch + 0.030 * fine
+            let cell = n.worley3(q.x * 0.42, q.y * 0.42, q.z * 0.42)
+            let size = 0.10 + 0.16 * n.simplex3(q.x * 0.11 + 5.0, q.y * 0.11, q.z * 0.11).value
+            let spot = (1.0 - soft(size * 0.55, size + 0.05, cell.f1.value)) * freckles * (0.35 + 0.65 * soft(0.25, 0.9, blunt + 0.25 * cloud))
+            let dust = 1.0 - soft(0.03, 0.09, n.worley3(q.x * 0.62 + 11.0, q.y * 0.62, q.z * 0.62).f1.value)
+            let c = tone.mul(shade).lerp(v(tone.x * 0.42, tone.y * 0.30, tone.z * 0.22), spot * 0.62).lerp(v(0.80, 0.72, 0.62), dust * 0.35)
+            colour.push(ink(c.x))
+            colour.push(ink(c.y))
+            colour.push(ink(c.z))
+            colour.push(255u8)
+            let e: f32 = 0.00004
+            let side = v(-std.f32.sin(f), 0.0, std.f32.cos(f))
+            let up = egg_normal(a, f).cross(side).unit()
+            let up2 = if up.y < 0.0 { up.mul(-1.0) } else { up }
+            let here = shell_relief(n, p)
+            let dx = (shell_relief(n, p.add(side.mul(e))) - here) / e
+            let dy = (shell_relief(n, p.add(up2.mul(e))) - here) / e
+            let t = v(-dx, -dy, 1.0).unit()
+            push_wide(mut bump, t.x)
+            push_wide(mut bump, t.y)
+            push_wide(mut bump, t.z)
+            push_wide(mut bump, 1.0)
+            let gloss = byte(0.40 + 0.055 * patch + 0.045 * cloud + 0.03 * fine + 0.10 * dust)
+            sheen.push(gloss)
+            sheen.push(gloss)
+            sheen.push(gloss)
+            sheen.push(255u8)
+        }
+    }
+    bloodshot.Material3D {
+        albedo: grey(1.0), roughness: 1.0, base_ior: 1.45, specular_weight: 0.85, specular_aa: 1.0
+        albedo_map: g.image(w, h, colour.view_of())?
+        normal_map: g.normal_image16(w, h, bump.view_of())?
+        roughness_map: g.image(w, h, sheen.view_of())?
+        subsurface_radius: v(0.0016, 0.00062, 0.00034)
+    }
+}
+
+/// The papery white lining, thin enough for light to come through.
+priv fn egg_lining() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.90, 0.855, 0.79), roughness: 0.48, specular_weight: 0.7, diffuse_transmission: 0.30 }
+}

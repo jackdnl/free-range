@@ -1,0 +1,293 @@
+/// The set: a counter under a kitchen window at sunrise, with a gas hob at its right end.
+///
+/// Metres. The counter top is y = 0; x runs along it, the back wall stands at z = -0.35, the front edge at z = +0.30.
+namespace bloodshot.free_range
+
+priv const WALL_Z: f32 = -0.35
+priv const WIN_L: f32 = -0.90
+priv const WIN_R: f32 = 0.10
+priv const WIN_B: f32 = 0.14
+priv const WIN_T: f32 = 1.10
+priv const TILE_T: f32 = 0.62
+/// Where the burner stands and how high its flame begins.
+priv const BURNER: bloodshot.V3 = bloodshot.V3 { x: 0.84, y: 0.0280, z: 0.0 }
+/// The way the sunlight travels.
+priv const SUNWARD: bloodshot.V3 = bloodshot.V3 { x: 0.55, y: -0.38, z: 0.75 }
+
+/// One surface of the set.
+priv struct Slab { mesh: bloodshot.MeshId, mat: bloodshot.Material3D, dusty: bool }
+
+priv struct Kitchen {
+    slabs: Vec<Slab>
+    curtain: bloodshot.MeshId, linen: bloodshot.Material3D
+    basil: Prop, clock: Prop, jug: Prop, pan: Prop, pot: Prop, crock: Prop, spoon: Prop, kettle: Prop, lemon: Prop, onion: Prop, board: Prop, crate: Prop, cup: Prop, basket: Prop
+    cloth: bloodshot.MeshId, gingham: bloodshot.Material3D
+    drifts: bloodshot.MeshId, flour: bloodshot.Material3D
+    knife: Knife
+    tray: bloodshot.MeshId, lid: bloodshot.MeshId, pulp: bloodshot.Material3D, label: bloodshot.MeshId, label_print: bloodshot.Material3D
+    bowl: bloodshot.MeshId, white: bloodshot.MeshId, yolk: bloodshot.MeshId, wires: bloodshot.MeshId, grip: bloodshot.MeshId
+    card: bloodshot.MeshId, note: bloodshot.Material3D
+    bag: bloodshot.MeshId, bag_top: bloodshot.MeshId, bag_print: bloodshot.Material3D, bag_paper: bloodshot.Material3D
+    panel: bloodshot.MeshId, ball: bloodshot.MeshId, sky: bloodshot.Map3D
+    tongues: bloodshot.MeshId, fire: bloodshot.Material3D
+}
+
+priv fn painted(c: bloodshot.V3) -> bloodshot.Material3D {
+    bloodshot.Material3D {
+        albedo: c, roughness: 0.42, clearcoat: 0.35, coat_roughness: 0.28
+        weather: bloodshot.Weathering { mottle: 0.10, roughness_breakup: 0.35, micro_bump: 0.05, scale: 26.0 }
+    }
+}
+
+priv fn brass(rough: f32) -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.83, 0.60, 0.27), metallic: 1.0, roughness: rough, weather: bloodshot.Weathering { mottle: 0.22, roughness_breakup: 0.5, scale: 60.0 } }
+}
+
+priv fn iron() -> bloodshot.Material3D {
+    bloodshot.Material3D { albedo: v(0.030, 0.029, 0.028), roughness: 0.50, specular_weight: 1.0, weather: bloodshot.Weathering { mottle: 0.25, roughness_breakup: 0.4, micro_bump: 0.35, scale: 420.0 } }
+}
+
+/// The hole for the window, cut out of a wall band between two heights.
+priv fn wall_band(mut m: bloodshot.Mesh3D, y0: f32, y1: f32, scale: f32) {
+    let z0 = WALL_Z - 0.16
+    m.push_box_world_uv(v(-1.60, y0, z0), v(WIN_L, y1, WALL_Z), scale)
+    m.push_box_world_uv(v(WIN_R, y0, z0), v(2.10, y1, WALL_Z), scale)
+    let lo = std.f32.max(y0, WIN_B)
+    let hi = std.f32.min(y1, WIN_T)
+    if y0 < WIN_B { m.push_box_world_uv(v(WIN_L, y0, z0), v(WIN_R, lo, WALL_Z), scale) }
+    if y1 > WIN_T { m.push_box_world_uv(v(WIN_L, hi, z0), v(WIN_R, y1, WALL_Z), scale) }
+}
+
+priv fn board(mut m: bloodshot.Mesh3D, lo: bloodshot.V3, hi: bloodshot.V3, round: f32) {
+    m.push_beveled_aabb(lo, hi, round, 3)
+}
+
+priv fn window_wood() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let zb = WALL_Z - 0.135
+    let zf = WALL_Z - 0.080
+    // Frame, middle post, glazing bars.
+    board(mut m, v(WIN_L, WIN_B, zb), v(WIN_L + 0.045, WIN_T, zf), 0.003)
+    board(mut m, v(WIN_R - 0.045, WIN_B, zb), v(WIN_R, WIN_T, zf), 0.003)
+    board(mut m, v(WIN_L, WIN_B, zb), v(WIN_R, WIN_B + 0.048, zf), 0.003)
+    board(mut m, v(WIN_L, WIN_T - 0.045, zb), v(WIN_R, WIN_T, zf), 0.003)
+    board(mut m, v(-0.430, WIN_B, zb), v(-0.370, WIN_T, zf + 0.006), 0.004)
+    for x in [-0.640f32, -0.160] { board(mut m, v(x - 0.009, WIN_B, zb + 0.012), v(x + 0.009, WIN_T, zf - 0.008), 0.003) }
+    for y in [0.470f32, 0.780] { board(mut m, v(WIN_L, y - 0.009, zb + 0.012), v(WIN_R, y + 0.009, zf - 0.008), 0.003) }
+    // Sill and the lining of the opening.
+    board(mut m, v(WIN_L - 0.045, WIN_B - 0.026, WALL_Z - 0.10), v(WIN_R + 0.045, WIN_B, WALL_Z + 0.030), 0.005)
+    board(mut m, v(WIN_L - 0.055, WIN_B, WALL_Z - 0.004), v(WIN_L, WIN_T + 0.055, WALL_Z + 0.014), 0.004)
+    board(mut m, v(WIN_R, WIN_B, WALL_Z - 0.004), v(WIN_R + 0.055, WIN_T + 0.055, WALL_Z + 0.014), 0.004)
+    board(mut m, v(WIN_L - 0.055, WIN_T, WALL_Z - 0.004), v(WIN_R + 0.055, WIN_T + 0.055, WALL_Z + 0.014), 0.004)
+    m
+}
+
+/// A hanging curtain, gathered at the rod. `u` runs across it.
+priv fn curtain_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    sheet(mut m, 260u32, 60u32, false, { u, w =>
+        let deep = 0.010 + 0.020 * w
+        let f = u * TAU * 7.0 + 0.9 * std.f32.sin(u * 9.0 + w * 1.7) + 0.35 * std.f32.sin(w * 4.0 + u * 21.0)
+        v((u - 0.5) * (0.20 + 0.05 * w) + 0.004 * std.f32.cos(f), -w, deep * std.f32.sin(f) + 0.006 * std.f32.sin(w * 6.0 + u * 5.0))
+    })
+    m
+}
+
+/// Cast-iron pan support: three fingers standing on a low ring. The gap on the left leaves the way to the flame open.
+priv fn grate_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for k in 0u32..3u32 {
+        let turn = bloodshot.Transform3D.at(v(BURNER.x, 0.0, BURNER.z)).yaw([std.f32.PI * 0.5, 0.20, std.f32.PI - 0.20][k.to_u64()])
+        let knots = [
+            bloodshot.section3d(v(0.0, 0.0125, 0.1340), 0.0062, 0.0050), bloodshot.section3d(v(0.0, 0.0200, 0.1345), 0.0052, 0.0050), bloodshot.section3d(v(0.0, 0.0360, 0.1320), 0.0048, 0.0052), bloodshot.section3d(v(0.0, 0.0440, 0.1220), 0.0046, 0.0052)
+            bloodshot.section3d(v(0.0, 0.0462, 0.1050), 0.0046, 0.0052), bloodshot.section3d(v(0.0, 0.0466, 0.0800), 0.0044, 0.0050), bloodshot.section3d(v(0.0, 0.0462, 0.0560), 0.0040, 0.0046), bloodshot.section3d(v(0.0, 0.0445, 0.0475), 0.0030, 0.0034)
+        ]
+        let arm = bloodshot.Mesh3D {}
+        arm.sweep(knots, v(1.0, 0.0, 0.0), 28, 10)
+        m.push_mesh(arm, turn)
+    }
+    let ring = bloodshot.Mesh3D.lathe([
+        bloodshot.profile3d(0.1255, 0.0120), bloodshot.profile3d(0.1400, 0.0120), bloodshot.profile3d(0.1405, 0.0140), bloodshot.profile3d(0.1390, 0.0154), bloodshot.profile3d(0.1265, 0.0154), bloodshot.profile3d(0.1250, 0.0140), bloodshot.profile3d(0.1255, 0.0120)
+    ], 160)
+    m.push_mesh(ring, bloodshot.Transform3D.at(v(BURNER.x, 0.0, BURNER.z)))
+    m
+}
+
+priv fn burner_mesh() -> (bloodshot.Mesh3D, bloodshot.Mesh3D, bloodshot.Mesh3D) {
+    let dish = bloodshot.Mesh3D.lathe([
+        bloodshot.profile3d(0.0, 0.0122), bloodshot.profile3d(0.0640, 0.0122), bloodshot.profile3d(0.0655, 0.0132), bloodshot.profile3d(0.0640, 0.0142), bloodshot.profile3d(0.0480, 0.0138), bloodshot.profile3d(0.0460, 0.0128)
+        bloodshot.profile3d(0.0345, 0.0128), bloodshot.profile3d(0.0338, 0.0150), bloodshot.profile3d(0.0338, 0.0215), bloodshot.profile3d(0.0352, 0.0222), bloodshot.profile3d(0.0352, 0.0238), bloodshot.profile3d(0.0, 0.0238)
+    ], 128)
+    // The ported ring: 40 little teeth with slots between them.
+    let ring = bloodshot.Mesh3D {}
+    for k in 0u32..40u32 {
+        let a = TAU * k.to_f32() / 40.0
+        let at = bloodshot.Transform3D.at(v(0.0, 0.0258, 0.0)).yaw(a).compose(bloodshot.Transform3D.at(v(0.0, 0.0, 0.0333)))
+        ring.push_beveled_box(v(0.0033, 0.0046, 0.0060), 0.0007, 2, at)
+    }
+    let cap = bloodshot.Mesh3D.lathe([
+        bloodshot.profile3d(0.0, 0.0278), bloodshot.profile3d(0.0360, 0.0278), bloodshot.profile3d(0.0378, 0.0284), bloodshot.profile3d(0.0384, 0.0296), bloodshot.profile3d(0.0378, 0.0310), bloodshot.profile3d(0.0355, 0.0322)
+        bloodshot.profile3d(0.0250, 0.0333), bloodshot.profile3d(0.0120, 0.0337), bloodshot.profile3d(0.0, 0.0338)
+    ], 128)
+    (dish, ring, cap)
+}
+
+priv fn knob_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.lathe([
+        bloodshot.profile3d(0.0, 0.0), bloodshot.profile3d(0.0215, 0.0), bloodshot.profile3d(0.0220, 0.0012), bloodshot.profile3d(0.0205, 0.0040), bloodshot.profile3d(0.0170, 0.0050), bloodshot.profile3d(0.0160, 0.0070)
+        bloodshot.profile3d(0.0155, 0.0190), bloodshot.profile3d(0.0148, 0.0206), bloodshot.profile3d(0.0130, 0.0214), bloodshot.profile3d(0.0, 0.0216)
+    ], 72)
+    m.push_beveled_box(v(0.0035, 0.0050, 0.0300), 0.0014, 3, bloodshot.Transform3D.at(v(0.0, 0.0222, 0.0)))
+    m
+}
+
+priv fn build_kitchen(mut g: bloodshot.Geometry3D, sky: str) -> Kitchen needs { std.sys.Fs } fails { bloodshot.Error } {
+    let slabs: Vec<Slab> = []
+    let counter = bloodshot.Mesh3D {}
+    counter.push_box_world_uv(v(-1.60, -0.042, WALL_Z), v(2.10, 0.0, 0.296), 1.0)
+    let wood = scanned(mut g, "wood_table_worn", 1.15)?
+    slabs.push(Slab { mesh: g.add(move counter), mat: bloodshot.Material3D { albedo: v(1.55, 1.42, 1.30), normal_strength: 0.62, clearcoat: 0.22, coat_roughness: 0.30, ..wood.clone() }, dusty: false })
+    let nose = bloodshot.Mesh3D {}
+    nose.push_beveled_aabb(v(-1.60, -0.042, 0.285), v(2.10, 0.0, 0.302), 0.004, 4)
+    slabs.push(Slab { mesh: g.add(move nose), mat: bloodshot.Material3D { albedo: v(1.55, 1.42, 1.30), triplanar_scale: 1.15, ..wood.clone() }, dusty: false })
+    let front = bloodshot.Mesh3D {}
+    front.push_box_world_uv(v(-1.60, -0.90, -0.34), v(2.10, -0.042, 0.255), 1.0)
+    let sage = painted(v(0.205, 0.265, 0.225))
+    slabs.push(Slab { mesh: g.add(move front), mat: sage.clone(), dusty: false })
+    let tiles = bloodshot.Mesh3D {}
+    wall_band(mut tiles, 0.0, TILE_T, 1.0)
+    let glaze = scanned(mut g, "long_white_tiles", 0.80)?
+    slabs.push(Slab { mesh: g.add(move tiles), mat: bloodshot.Material3D { albedo: v(1.0, 0.99, 0.965), clearcoat: 0.55, coat_roughness: 0.10, normal_strength: 1.2, ..glaze }, dusty: false })
+    let wall = bloodshot.Mesh3D {}
+    wall_band(mut wall, TILE_T, 1.75, 1.0)
+    wall.push_box_world_uv(v(-1.76, -0.90, -0.51), v(-1.60, 1.75, 2.90), 1.0)
+    wall.push_box_world_uv(v(2.10, -0.90, -0.51), v(2.26, 1.75, 2.90), 1.0)
+    wall.push_box_world_uv(v(-1.76, -0.90, 2.90), v(2.26, 1.75, 3.00), 1.0)
+    let plaster = scanned(mut g, "painted_plaster_wall", 0.8)?
+    let blue = bloodshot.Material3D { albedo: v(0.62, 0.80, 0.76), ..plaster.clone() }
+    slabs.push(Slab { mesh: g.add(move wall), mat: blue, dusty: false })
+    let lid = bloodshot.Mesh3D {}
+    lid.push_box_world_uv(v(-1.76, 1.75, -0.51), v(2.26, 1.80, 3.00), 1.0)
+    slabs.push(Slab { mesh: g.add(move lid), mat: bloodshot.Material3D { albedo: v(1.35, 1.32, 1.24), ..plaster }, dusty: false })
+    let ground = bloodshot.Mesh3D {}
+    ground.push_box_world_uv(v(-1.76, -0.95, -0.40), v(2.26, -0.90, 3.00), 1.0)
+    slabs.push(Slab { mesh: g.add(move ground), mat: scanned(mut g, "terracotta_floor_tiles", 0.7)?, dusty: false })
+    // A tile ledge where the tiles end, and the window.
+    let ledge = bloodshot.Mesh3D {}
+    ledge.push_beveled_aabb(v(-1.60, TILE_T - 0.006, WALL_Z - 0.002), v(WIN_L - 0.055, TILE_T + 0.016, WALL_Z + 0.014), 0.004, 3)
+    ledge.push_beveled_aabb(v(WIN_R + 0.055, TILE_T - 0.006, WALL_Z - 0.002), v(2.10, TILE_T + 0.016, WALL_Z + 0.014), 0.004, 3)
+    let ivory = painted(v(0.80, 0.77, 0.69))
+    slabs.push(Slab { mesh: g.add(move ledge), mat: sage.clone(), dusty: true })
+    slabs.push(Slab { mesh: g.add(window_wood()), mat: ivory.clone(), dusty: true })
+    // The tall cupboard at the right end.
+    let tall = bloodshot.Mesh3D {}
+    tall.push_beveled_aabb(v(1.42, -0.90, WALL_Z), v(2.05, 1.52, 0.24), 0.004, 3)
+    for r in [(0.02f32, 0.70f32), (0.74, 1.46)] {
+        let (a, b) = r
+        // Raised frame round a sunken panel, on the side that faces the counter.
+        for q in [(a, a + 0.07, -0.30f32, 0.20f32), (b - 0.07, b, -0.30, 0.20), (a, b, -0.30, -0.23), (a, b, 0.13, 0.20)] {
+            let (y0, y1, z0, z1) = q
+            tall.push_beveled_aabb(v(1.408, y0, z0), v(1.425, y1, z1), 0.003, 3)
+        }
+    }
+    slabs.push(Slab { mesh: g.add(move tall), mat: sage.clone(), dusty: true })
+    // The hob.
+    let hob = bloodshot.Mesh3D {}
+    hob.push_beveled_aabb(v(0.60, -0.004, -0.262), v(1.10, 0.0122, 0.262), 0.0050, 5)
+    slabs.push(Slab { mesh: g.add(move hob), mat: bloodshot.Material3D { albedo: v(0.012, 0.013, 0.016), roughness: 0.32, clearcoat: 1.0, coat_roughness: 0.045, weather: bloodshot.Weathering { roughness_breakup: 0.25, scale: 30.0 } }, dusty: true })
+    let (dish, ring, cap) = burner_mesh()
+    let there = bloodshot.Transform3D.at(v(BURNER.x, 0.0, BURNER.z))
+    let dish2 = bloodshot.Mesh3D {}
+    dish2.push_mesh(dish, there)
+    let ring2 = bloodshot.Mesh3D {}
+    ring2.push_mesh(ring, there)
+    let cap2 = bloodshot.Mesh3D {}
+    cap2.push_mesh(cap, there)
+    slabs.push(Slab { mesh: g.add(move dish2), mat: brass(0.26), dusty: true })
+    slabs.push(Slab { mesh: g.add(move ring2), mat: brass(0.30), dusty: false })
+    slabs.push(Slab { mesh: g.add(move cap2), mat: brass(0.22), dusty: true })
+    slabs.push(Slab { mesh: g.add(grate_mesh()), mat: iron(), dusty: true })
+    let knobs = bloodshot.Mesh3D {}
+    for k in 0u32..3u32 { knobs.push_mesh(knob_mesh(), bloodshot.Transform3D.at(v(1.055, 0.0120, 0.030 + 0.075 * k.to_f32())).yaw(if k == 1u32 { 1.1 } else { 0.0 })) }
+    slabs.push(Slab { mesh: g.add(move knobs), mat: brass(0.24), dusty: true })
+    // Spark plug beside the burner.
+    let plug = bloodshot.Mesh3D {}
+    plug.push_tube(v(BURNER.x - 0.0425, 0.0130, 0.0105), v(BURNER.x - 0.0425, 0.0235, 0.0105), bloodshot.TubeOptions { r0: 0.0024, r1: 0.0021, segments: 24 })
+    slabs.push(Slab { mesh: g.add(move plug), mat: bloodshot.Material3D { albedo: grey(0.82), roughness: 0.25, clearcoat: 0.6 }, dusty: false })
+    let pin = bloodshot.Mesh3D {}
+    pin.push_tube(v(BURNER.x - 0.0425, 0.0235, 0.0105), v(BURNER.x - 0.0405, 0.0268, 0.0100), bloodshot.TubeOptions { r0: 0.0007, r1: 0.0005, segments: 12 })
+    slabs.push(Slab { mesh: g.add(move pin), mat: bloodshot.Material3D { albedo: grey(0.55), metallic: 1.0, roughness: 0.3 }, dusty: false })
+    // A brass rail over the hob.
+    let rail = bloodshot.Mesh3D {}
+    rail.push_tube(v(0.42, 0.500, -0.312), v(1.34, 0.500, -0.312), bloodshot.TubeOptions { r0: 0.0055, r1: 0.0055, segments: 32 })
+    for x in [0.46f32, 0.88, 1.30] { rail.push_tube(v(x, 0.500, -0.352), v(x, 0.500, -0.310), bloodshot.TubeOptions { r0: 0.0042, r1: 0.0042, segments: 20 }) }
+    rail.push_tube(v(WIN_L - 0.10, 1.205, -0.300), v(WIN_R + 0.10, 1.205, -0.300), bloodshot.TubeOptions { r0: 0.0070, r1: 0.0070, segments: 32 })
+    slabs.push(Slab { mesh: g.add(move rail), mat: brass(0.20), dusty: true })
+
+    let card = bloodshot.Mesh3D {}
+    sheet(mut card, 24u32, 24u32, false, { u, w => v((u - 0.5) * 0.126, w * 0.084, 0.0035 * std.f32.sin(u * 2.6 + 0.3) + 0.0016 * w * w) })
+    let print = picture(mut g, "assets/free_range/labels/flour.png")?
+    let kraft = bloodshot.Material3D { albedo: v(0.86, 0.80, 0.69), roughness: 0.74, specular_weight: 0.6, weather: bloodshot.Weathering { mottle: 0.10, roughness_breakup: 0.2, micro_bump: 0.05, scale: 190.0 } }
+    Kitchen {
+        slabs: move slabs
+        curtain: g.add(curtain_mesh()), linen: bloodshot.Material3D { albedo: v(0.84, 0.80, 0.71), roughness: 0.95, specular_weight: 0.2, diffuse_transmission: 0.48, normal_map: picture(mut g, "assets/free_range/textures/rough_linen/nor.jpg")?, uv_scale: 3.0 }
+        basil: prop(mut g, "potted_plant_04")?, clock: prop(mut g, "alarm_clock_01")?, jug: prop(mut g, "jug_01")?, pan: prop(mut g, "brass_pan_01")?, pot: prop(mut g, "brass_pot_01")?
+        crock: prop(mut g, "ceramic_vase_02")?, spoon: prop(mut g, "wooden_spoon")?, kettle: prop(mut g, "vintage_electric_kettle")?, lemon: prop(mut g, "lemon")?, onion: prop(mut g, "yellow_onion")?
+        board: prop(mut g, "wooden_cutting_board")?, crate: prop(mut g, "CheeseBox_01")?, cup: prop(mut g, "wooden_bowl_02")?, basket: rounded(mut g, prop(mut g, "wicker_basket_01")?, 2u32)
+        cloth: g.add(cloth_mesh(Press {})), gingham: scanned(mut g, "gingham_check", 1.0)?
+        drifts: g.add(drift_mesh()), flour: bloodshot.Material3D { albedo: v(0.93, 0.92, 0.885), roughness: 0.96, specular_weight: 0.25, diffuse_roughness: 0.8, weather: bloodshot.Weathering { mottle: 0.04, micro_bump: 0.17, scale: 520.0 } }
+        knife: Knife { blade: g.add(cleaver_mesh()), grip: g.add(grip_mesh()), rivet: g.add(bloodshot.Mesh3D.cylinder(1.0, 1.0, 32, true)) }
+        tray: g.add(tray_mesh(3u32, 2u32)), lid: g.add(lid_shell()), pulp: pulp(mut g, v(0.46, 0.42, 0.355))?
+        label: g.add(label_mesh()), label_print: bloodshot.Material3D { albedo: v(0.50, 0.475, 0.45), albedo_map: picture(mut g, "assets/free_range/labels/title.png")?, roughness: 0.56, specular_weight: 0.7, weather: bloodshot.Weathering { mottle: 0.07, roughness_breakup: 0.25, micro_bump: 0.16, scale: 760.0 } }
+        bowl: g.add(bowl_mesh()), white: g.add(white_mesh()), yolk: g.add(yolk_mesh())
+        wires: g.add(whisk_wires()), grip: g.add(whisk_grip())
+        card: g.add(move card), note: bloodshot.Material3D { albedo: grey(1.0), albedo_map: picture(mut g, "assets/free_range/labels/card.png")?, roughness: 0.80, specular_weight: 0.5 }
+        bag: g.add(bag_body()), bag_top: g.add(bag_top()), bag_print: bloodshot.Material3D { albedo_map: print, ..kraft.clone() }, bag_paper: kraft
+        panel: g.add(bloodshot.Mesh3D.panel()), ball: g.add(bloodshot.Mesh3D.sphere(1.0, 4)), tongues: g.add(tongues_mesh()), fire: tongues_fire(mut g)?, sky: g.hdr(load(sky)?.view_of())?
+    }
+}
+
+/// Where the loose things stand. Flour settles on them as `dust` rises from 0 to 1.
+/// `close` is the counter from a hand away: there the varnish that makes it gleam across a room glares like wet leather, so it is only oiled.
+@derive(Copy)
+priv struct Dressing { dust: f32 = 0.0, close: bool = false }
+
+priv fn draw_kitchen(mut s: bloodshot.Scene3D, k: Kitchen, d: Dressing) {
+    let t0 = bloodshot.Transform3D {}
+    for i in 0u64..k.slabs.len() {
+        let q = k.slabs[i]
+        s.instance(q.mesh, t0, if q.dusty { bloodshot.Material3D { weather: if d.dust > 0.0 { dusted(d.dust) } else { q.mat.weather.clone() }, ..q.mat.clone() } } else if d.close && i == 0u64 { bloodshot.Material3D { normal_strength: 0.35, clearcoat: 0.0, specular_weight: 0.20, ..q.mat.clone() } } else { q.mat.clone() })
+    }
+    for x in [WIN_L - 0.050, WIN_R + 0.090] {
+        s.instance(k.curtain, bloodshot.Transform3D.at(v(x, 1.200, -0.290)).scaled(1.0, 1.02, 1.0), k.linen.clone())
+    }
+    place(mut s, k.basil, moved(v(-0.735, WIN_B, -0.398), 0.7, 0.86), d.dust)
+    // Over and round the hob.
+    place(mut s, k.pan, bloodshot.Transform3D.at(v(0.60, 0.155, -0.318)).compose(spin(v(1.0, 0.0, 0.0), std.f32.PI * 0.5)).scaled(0.95, 0.95, 0.95), 0.0)
+    place(mut s, k.pot, moved(v(1.21, 0.0, -0.18), 0.5, 0.72), d.dust)
+    place(mut s, k.crock, moved(v(0.475, 0.0, -0.270), 0.0, 0.56), d.dust)
+    for i in 0u32..3u32 {
+        let a = 2.1 * i.to_f32()
+        let lean = spin(v(std.f32.cos(a), 0.0, std.f32.sin(a)), 0.16).compose(spin(v(1.0, 0.0, 0.0), std.f32.PI * 0.5))
+        place(mut s, k.spoon, placed(v(0.475 + 0.012 * std.f32.sin(a), 0.205 + 0.012 * i.to_f32(), -0.270 - 0.012 * std.f32.cos(a)), lean), 0.0)
+    }
+    place(mut s, k.jug, moved(v(0.335, 0.0, -0.235), 2.7, 0.80), d.dust)
+    place(mut s, k.board, bloodshot.Transform3D.at(v(-1.14, 0.120, -0.318)).compose(spin(v(1.0, 0.0, 0.0), 1.45)).compose(spin(v(0.0, 1.0, 0.0), std.f32.PI * 0.5)), 0.0)
+    place(mut s, k.kettle, moved(v(-1.26, 0.0, -0.12), 0.6, 0.80), d.dust)
+}
+
+/// Sunrise: a hard warm sun through the window, the sky around it, and what the rest of the room gives back.
+@derive(Copy)
+priv struct Daybreak { sun: f32 = 26.0, sky: f32 = 3.2, room: f32 = 0.16, way: bloodshot.V3 = SUNWARD }
+
+priv fn light_kitchen(mut s: bloodshot.Scene3D, k: Kitchen, d: Daybreak) {
+    s.directional(k.panel, d.way.unit(), 0.55, v(1.0, 0.665, 0.375).mul(d.sun))
+    let wide = WIN_R - WIN_L - 0.09
+    let tall = WIN_T - WIN_B - 0.09
+    let at = v((WIN_L + WIN_R) * 0.5, (WIN_B + WIN_T) * 0.5, WALL_Z - 0.150)
+    let area = wide * tall * std.f32.PI
+    s.push_area_light(k.panel, bloodshot.AreaLight { position: at, target: at.add(v(0.0, -0.10, 1.0)), width: wide, height: tall, flux: v(0.80, 0.93, 1.10).mul(d.sky * area), one_sided: true, cast_shadow: false, specular_scale: 0.0 })
+    // Soft return from the unseen side of the room.
+    let far = v(0.9, 1.05, 2.6)
+    s.push_area_light(k.panel, bloodshot.AreaLight { position: far, target: v(0.15, 0.05, 0.0), width: 1.6, height: 1.2, flux: v(1.0, 0.93, 0.84).mul(d.room * 1.92 * std.f32.PI * 4.0), one_sided: true, cast_shadow: false, specular_scale: 0.35 })
+}

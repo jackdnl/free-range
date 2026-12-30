@@ -1,0 +1,129 @@
+/// Free Range. The last egg in the box escapes breakfast.
+namespace bloodshot.free_range
+
+priv struct Rig {
+    look: Look
+    set: Kitchen
+    eggs: Eggs
+    chick: Chick
+    halves: [bloodshot.MeshId; 4]
+    /// Volumes by film frame.
+    clouds: Vec<(u32, Cloud)>
+    grains: Vec<(u32, bloodshot.SphereCloud3D)>
+    cloths: Vec<(u32, bloodshot.MeshId)>
+    trims: Trims
+    /// Flour film and crumbs, for the shots after the bang.
+    leavings: Option<Leavings>
+    typist: Typist
+    /// The finished negative, for the last pass.
+    plates: bloodshot.StreamPlate
+}
+
+priv struct Look {
+    shot: u32, spp: u32, bounces: u32, expo: f32, sun: f32, sky: f32, room: f32, view: f32, turn: f32, dust: f32
+    ex: f32, ey: f32, ez: f32, ax: f32, ay: f32, az: f32, lens: f32, stop: f32, focus: f32
+}
+
+impl bloodshot.Painter for Rig {
+    fn draw(r: Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("film", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let t = sample.t_ns.to_f32() * 1.0e-9
+            if r.look.shot == 0u32 { look_around(r, r.look, t, mut stage) }
+            else if r.look.shot == 2u32 { finish(r, t, mut stage) }
+            else { paint_film(r, t, mut stage) }
+            if r.look.shot > 0u32 { draw_captions(r.typist, t, mut v, mut stage) }
+        }
+    }
+}
+
+priv fn trace(r: Rig, haze: f32, t: f32) -> bloodshot.Trace3D {
+    bloodshot.Trace3D {
+        spp: r.look.spp, bounces: r.look.bounces, exposure: r.look.expo, firefly_limit: 6.0, filter_glossy: 0.5
+        air: bloodshot.Air3D { bounds: .Some(bloodshot.AirBox3D { center: v(0.2, 0.55, 0.30), half_size: v(2.0, 0.60, 0.68), feather: 0.10 }), sigma_s: haze, g: 0.55, distance: 3.0, steps: 32u32, variation: 0.45, frequency: 5.0, time_s: t }
+        hdri: bloodshot.Environment3D { image: r.set.sky, strength: r.look.view, rotation: r.look.turn, linear_filter: true, probability: 0.02 }
+    }
+}
+
+/// The kitchen before anything happens, seen from wherever the controls put the camera.
+priv fn look_around(r: Rig, q: Look, t: f32, mut stage: bloodshot.Stage) {
+    let eye = v(q.ex, q.ey, q.ez)
+    let aim = v(q.ax, q.ay, q.az)
+    let far = if q.focus > 0.0 { q.focus } else { eye.sub(aim).length() }
+    stage.scene3d.begin(bloodshot.Camera3D.photograph(eye, aim, far, 0.024, q.lens * 0.001, q.stop), trace(r, 0.06, t))
+    light_kitchen(mut stage.scene3d, r.set, Daybreak { sun: q.sun, sky: q.sky, room: q.room })
+    draw_kitchen(mut stage.scene3d, r.set, Dressing { dust: q.dust })
+    let still = Moment { take: .Victims, t: 0.0 }
+    draw_breakfast(mut stage.scene3d, r.set, r.eggs, q.dust, still, still)
+    draw_block(mut stage.scene3d, r.set, q.dust)
+    draw_tower(mut stage.scene3d, r.set, 0.0, q.dust)
+    draw_bag(mut stage.scene3d, r.set, bag_pose(0.0), q.dust)
+    draw_basket(mut stage.scene3d, r.set, r.set.cloth, q.dust)
+    stage.scene3d.instance(r.eggs.whole, bloodshot.Transform3D.at(cup_at(0u32, 1u32)).yaw(0.4), r.eggs.skins[0].clone())
+    stage.scene3d.instance(r.eggs.whole, placed(v(-0.18, egg_rest(0.10), 0.06), spin(v(0.0, 0.0, 1.0), 0.10)), r.eggs.skins[0].clone())
+    stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.06, bloom_threshold: 1.1, bloom_intensity: 0.06, bloom_radius_px: 30.0, vignette: 0.20, pyramid_bloom: true })
+}
+
+priv fn number(mut p: bloodshot.FilmParams, name: str, initial: f64, help: str) -> f32 fails { bloodshot.Error } {
+    p.float(bloodshot.FloatParam { name: name.clone(), domain: .Look, initial, min: -100000.0, max: 100000.0, help: help.clone() })?.to_f32()
+}
+
+priv fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let look = Look {
+            shot: number(mut params, "shot", 1.0, "0 is a free camera in the kitchen, 1 traces the film, 2 prints the finished negative")?.to_u32()
+            spp: number(mut params, "spp", 48.0, "Paths per pixel")?.to_u32(), bounces: number(mut params, "bounces", 6.0, "Longest light path; the chick's down wants 11")?.to_u32()
+            expo: number(mut params, "expo", 1.1, "Camera exposure")?, sun: number(mut params, "sun", 20.0, "Sunlight through the window")?, sky: number(mut params, "sky", 5.0, "Skylight through the window")?
+            room: number(mut params, "room", 0.35, "Light from the rest of the room")?, view: number(mut params, "view", 1.2, "Brightness of the garden outside")?, turn: number(mut params, "turn", 1.76, "Which way the garden faces, in radians")?
+            dust: number(mut params, "dust", 0.0, "Free camera: flour on everything, 0 to 1")?
+            ex: number(mut params, "ex", 0.05, "Free camera: eye x, in metres")?, ey: number(mut params, "ey", 0.42, "Free camera: eye y")?, ez: number(mut params, "ez", 1.15, "Free camera: eye z")?
+            ax: number(mut params, "ax", 0.10, "Free camera: aim x")?, ay: number(mut params, "ay", 0.14, "Free camera: aim y")?, az: number(mut params, "az", -0.10, "Free camera: aim z")?
+            lens: number(mut params, "lens", 30.0, "Free camera: focal length in millimetres")?, stop: number(mut params, "stop", 5.6, "Free camera: f-stop")?, focus: number(mut params, "focus", 0.0, "Free camera: focus distance, 0 for the aim")?
+        }
+        // Baked clouds are large, so a process loads only those of the frames it is about to render.
+        let first = number(mut params, "v0", 0.0, "First frame to load volumes for")?.to_u32()
+        let last = number(mut params, "v1", 0.0, "The frame after the last one")?.to_u32()
+        let step = number(mut params, "vstep", 1.0, "Load every so many frames")?.to_u32()
+        let dust = Dust { scatters: number(mut params, "vn", 40.0, "Longest light path inside the flour")?.to_u32() }
+        let g = bloodshot.Geometry3D {}
+        let clouds = clouds_for(mut g, first, last, step, dust)?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        let here = std.sys.Fs.resolve(".") ?? "/"
+        let clips: Vec<bloodshot.AudioClip> = if opts.uses_audio() {
+            bloodshot.write_wav_i24("target/free_range.wav", soundtrack()?)?
+            [bloodshot.AudioClip.single("target/free_range.wav")]
+        } else { [] }
+        let negative = bloodshot.ExrPlateSource.open_pattern("$here/target/negative/f%d.exr", 0i64, film_frames().to_u64())?
+        defer negative.close()
+        let rig = Rig {
+            look
+            set: build_kitchen(mut g, "assets/free_range/hdri/garden_nook_4k.hdr")?
+            eggs: build_eggs(mut g)?
+            chick: build_chick(mut g)?
+            halves: halves(mut g, split_egg(CRACK, 26u32, 0.085, 5u32))
+            trims: build_trims(mut g)
+            leavings: if last == 0u32 || (last > 882u32 && first < 1408u32) { .Some(leavings(mut g)?) } else { .None }
+            typist: build_typist()
+            plates: negative.plate()
+            cloths: cloths_for(mut g, first, last, step)
+            clouds: move clouds
+            grains: grains_for(first, last, step)?
+        }
+        let seq = bloodshot.Seq.new()
+        let _ = seq.beat("film")
+        let long = film_frames().to_u64() * 1_000_000_000u64 / 24u64
+        seq.seek(long)
+        bloodshot.run_scene_cli(bloodshot.Scene<Rig> {
+            title: "Free Range", duration_ns: long, rig: move rig, geometry: move g
+            spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(24u32), deep: true, ..bloodshot.CanvasSpec.hd1080p60() }
+            tl: seq.compile_timeline()?, cuts: cut_times(), audio: move clips, fonts: [bloodshot.FontSpec { slot: TYPE_FACE, spec: "AmericanTypewriter-Semibold" }]
+        }, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("free_range: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 { provide { bloodshot.FilmHost } { run(std.os.args()) } }

@@ -1,0 +1,608 @@
+/// The cut: which shot runs when, and for every shot its camera and what the egg does.
+namespace bloodshot.free_range
+
+@derive(Copy, std.Eq)
+priv enum Take { Victims, Burner, Escape, Blade, Bonk, Topple, Burst, Chase, Wake, Skid, Halt, Tremble, Spark, Hush, Ignite, Flight, Fall, Landing, Hatch, Tray, Title }
+
+/// A shot and its length in frames, 24 to the second.
+@derive(Copy)
+priv struct Shot { take: Take, frames: u32 }
+
+priv const CUT: [Shot; 21] = [
+    Shot { take: .Victims, frames: 126u32 }, Shot { take: .Burner, frames: 78u32 }, Shot { take: .Escape, frames: 114u32 }, Shot { take: .Blade, frames: 114u32 }
+    Shot { take: .Bonk, frames: 40u32 }, Shot { take: .Topple, frames: 38u32 }, Shot { take: .Burst, frames: 40u32 }, Shot { take: .Chase, frames: 66u32 }
+    Shot { take: .Wake, frames: 58u32 }, Shot { take: .Skid, frames: 42u32 }, Shot { take: .Halt, frames: 54u32 }, Shot { take: .Tremble, frames: 36u32 }
+    Shot { take: .Spark, frames: 40u32 }, Shot { take: .Hush, frames: 36u32 }, Shot { take: .Ignite, frames: 60u32 }, Shot { take: .Flight, frames: 70u32 }, Shot { take: .Fall, frames: 54u32 }
+    Shot { take: .Landing, frames: 72u32 }, Shot { take: .Hatch, frames: 270u32 }, Shot { take: .Tray, frames: 108u32 }, Shot { take: .Title, frames: 72u32 }
+]
+
+priv fn film_frames() -> u32 {
+    let n: u32 = 0
+    for s in CUT { n += s.frames }
+    n
+}
+
+/// Film time of every hard cut, in nanoseconds.
+priv fn cut_times() -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n: u32 = 0
+    for s in CUT {
+        if n > 0u32 { out.push(n.to_u64() * 1_000_000_000u64 / 24u64) }
+        n += s.frames
+    }
+    out
+}
+
+/// The shot running at frame `f`, and the frame it starts on.
+priv fn shot_at(f: u32) -> (Shot, u32) {
+    let from: u32 = 0
+    for s in CUT {
+        if f < from + s.frames { return (s, from) }
+        from += s.frames
+    }
+    (CUT[CUT.len() - 1u64], from - CUT[CUT.len() - 1u64].frames)
+}
+
+/// Second at which a shot starts.
+priv fn shot_start(take: Take) -> f32 {
+    let from: u32 = 0
+    for s in CUT {
+        if s.take == take { break }
+        from += s.frames
+    }
+    from.to_f32() / 24.0
+}
+
+/// Where the camera stands, what it frames and what is sharp.
+@derive(Copy)
+priv struct View { eye: bloodshot.V3, aim: bloodshot.V3, sharp: bloodshot.V3, lens: f32 = 35.0, stop: f32 = 5.6, hand: f32 = 1.0 }
+
+/// A breath of hand-held movement.
+priv fn breathe(q: View, t: f32) -> View {
+    let n = bloodshot.Noise { seed: 12u32 }
+    let far = q.aim.sub(q.eye).length()
+    let a = v(n.simplex3(t * 0.45, 1.0, 0.0).value, n.simplex3(t * 0.45, 7.0, 0.0).value, n.simplex3(t * 0.40, 13.0, 0.0).value)
+    let b = v(n.simplex3(t * 0.60, 21.0, 0.0).value, n.simplex3(t * 0.60, 27.0, 0.0).value, 0.0)
+    View { eye: q.eye.add(a.mul(0.0016 * q.hand * far / 0.3)), aim: q.aim.add(b.mul(0.0030 * q.hand * far / 0.3)), ..q }
+}
+
+priv fn camera_of(q: View) -> bloodshot.Camera3D {
+    let look = q.aim.sub(q.eye).unit()
+    bloodshot.Camera3D.photograph(q.eye, q.aim, std.f32.max(q.sharp.sub(q.eye).dot(look), 0.01), 0.024, q.lens * 0.001, q.stop)
+}
+
+/// The Hall of the Mountain King runs at this many seconds to an eighth note.
+priv const EIGHTH: f32 = 0.2925
+
+priv const LAST_EGG: bloodshot.V3 = bloodshot.V3 { x: 0.2615, y: 0.0338, z: -0.0021 }
+/// Where the egg lands when it hops out of the box.
+priv const TOUCHDOWN: bloodshot.V3 = bloodshot.V3 { x: 0.268, y: 0.0, z: 0.108 }
+
+priv fn view_of_take(take: Take, t: f32) -> View {
+    match take {
+        .Victims => {
+            let eye = path([(0.0, v(0.146, 0.128, 0.008)), (1.6, v(0.142, 0.112, 0.056)), (3.2, v(0.166, 0.076, 0.172)), (4.7, v(0.196, 0.058, 0.196)), (5.4, v(0.200, 0.056, 0.194))], t)
+            let aim = path([(0.0, v(0.094, 0.018, -0.090)), (1.6, v(0.102, 0.020, -0.062)), (3.2, v(0.205, 0.024, 0.030)), (4.7, v(0.258, 0.050, -0.004)), (5.4, v(0.259, 0.051, -0.004))], t)
+            let sharp = path([(0.0, v(0.082, 0.028, -0.080)), (1.5, v(0.092, 0.028, -0.072)), (2.9, v(0.182, 0.026, 0.060)), (4.2, LAST_EGG.add(v(-0.005, 0.0, 0.020))), (5.4, LAST_EGG.add(v(-0.005, 0.0, 0.020)))], t)
+            View { eye, aim, sharp, lens: 42.0, stop: 9.0, hand: 0.6 }
+        }
+        .Burner => {
+            let eye = v(1.010, 0.066, 0.094)
+            let near = v(BURNER.x + 0.035, 0.030, 0.014)
+            let pull = soft(2.05, 2.55, t)
+            View { eye: eye.add(v(-0.018 * t / 3.2, 0.0, 0.0)), aim: v(0.800, 0.046, 0.034), sharp: near.lerp(LAST_EGG.add(v(0.02, 0.0, 0.0)), pull), lens: 50.0, stop: 5.6, hand: 0.5 }
+        }
+        .Escape => {
+            let eye = path([(0.0, v(0.112, 0.054, 0.272)), (2.2, v(0.108, 0.048, 0.276)), (4.8, v(0.050, 0.044, 0.290))], t)
+            let aim = path([(0.0, v(0.246, 0.050, 0.010)), (1.6, v(0.246, 0.050, 0.012)), (2.6, v(0.232, 0.042, 0.050)), (4.8, v(0.176, 0.040, 0.080))], t)
+            View { eye, aim, sharp: hero_at(take, t).origin.add(v(-0.004, 0.0, 0.018)), lens: 42.0, stop: 6.3, hand: 0.8 }
+        }
+        .Blade => {
+            let e = hero_at(take, t).origin
+            let slide = track([(0.0, 0.0), (2.6, 0.55), (4.8, 1.0)], t)
+            View { eye: v(-0.030 - 0.058 * slide, 0.062, 0.262), aim: v(-0.105 - 0.045 * slide, 0.047, -0.020), sharp: e.add(v(0.0, 0.0, 0.016)), lens: 40.0, stop: 8.0, hand: 0.8 }
+        }
+        .Bonk => View { eye: v(-0.470, 0.046, 0.250), aim: v(-0.645, 0.058, -0.010), sharp: hero_at(take, t).origin.add(v(0.008, 0.0, 0.018)), lens: 38.0, stop: 6.3, hand: 0.7 }
+        .Topple => View { eye: v(-0.560, 0.028, 0.150), aim: v(-0.735, 0.172 + 0.010 * t, -0.040), sharp: v(-0.76, 0.26, -0.02), lens: 26.0, stop: 8.0, hand: 1.6 }
+        .Burst => View { eye: v(-0.235 + 0.02 * t, 0.070, 0.330), aim: v(-0.500 + 0.05 * t, 0.085, 0.000), sharp: hero_at(take, t).origin, lens: 28.0, stop: 11.0, hand: 1.4 + 3.0 * std.f32.exp(-std.f32.abs(t - 0.32) / 0.12) }
+        .Chase => {
+            let e = hero_at(take, t).origin
+            let near = track([(0.0, 0.250), (1.4, 0.215), (2.75, 0.175)], t)
+            View { eye: v(e.x + near, 0.046, e.z + track([(0.0, 0.060), (1.7, 0.062), (2.75, 0.092)], t)), aim: v(e.x - 0.060, 0.074, e.z - 0.052), sharp: v(e.x + 0.012, 0.03, e.z), lens: 26.0, stop: 11.0, hand: 1.8 }
+        }
+        .Wake => {
+            let e = hero_at(take, t).origin
+            View { eye: v(e.x + 0.050 - 0.030 * t, 0.072, 0.520), aim: v(e.x - 0.055, 0.066, 0.020), sharp: e.add(v(0.0, 0.0, 0.015)), lens: 34.0, stop: 11.0, hand: 1.4 }
+        }
+        .Skid => {
+            let e = hero_at(take, t).origin
+            View { eye: v(0.690 + 0.012 * t, 0.165, 0.420), aim: v(mix(e.x, 0.760, 0.72) - 0.010, 0.040, 0.004), sharp: e.add(v(0.0, 0.008, 0.016)), lens: 34.0, stop: 11.0, hand: 1.2 }
+        }
+        .Halt => View { eye: v(0.850, 0.030, 0.430 - 0.008 * t), aim: v(0.702, 0.136, -0.010), sharp: hero_at(take, t).origin.add(v(0.0, 0.0, 0.016)), lens: 25.0, stop: 9.0, hand: 0.35 }
+        .Tremble => View { eye: v(0.838, 0.056, 0.170 - 0.004 * t), aim: v(0.752, 0.045, 0.004), sharp: hero_at(take, t).origin.add(v(0.008, 0.0, 0.019)), lens: 52.0, stop: 9.0, hand: 0.5 }
+        .Spark => View { eye: v(0.784, 0.050, 0.150), aim: v(0.797, 0.042, 0.0), sharp: crumb_at(t).lerp(v(0.800, 0.042, 0.004), 0.5), lens: 85.0, stop: 13.0, hand: 0.25 }
+        .Hush => View { eye: v(0.842 - 0.004 * t, 0.034, 0.300 - 0.010 * t), aim: v(0.770, 0.066, 0.0), sharp: hero_at(take, t).origin.add(v(0.002, 0.0, 0.018)), lens: 38.0, stop: 9.0, hand: 0.3 }
+        .Ignite => View { eye: v(0.545 - 0.020 * t, 0.115 - 0.020 * soft(0.8, 2.6, t), 0.700 + 0.012 * t), aim: v(0.480 - 0.030 * t, track([(0.0, 0.165), (0.8, 0.185), (1.7, 0.300), (2.5, 0.430)], t), -0.040), sharp: v(0.62, 0.10, 0.02).lerp(v(0.45, 0.45, 0.25), soft(1.3, 2.0, t)), lens: 25.0, stop: 9.0, hand: 1.0 + 2.2 * std.f32.exp(-std.f32.abs(t - 0.6) / 0.5) }
+        .Flight => {
+            let e = flying(since_bang(Moment { take, t }), BOW).origin
+            let k = soft(0.0, 2.9, t)
+            View { eye: e.add(v(-0.190 + 0.050 * k, -0.045 + 0.055 * k, 0.215)), aim: e.add(v(0.045 - 0.030 * k, 0.012, -0.020)), sharp: e.add(v(-0.010, 0.0, 0.014)), lens: 35.0, stop: 9.0, hand: 0.8 }
+        }
+        .Fall => {
+            let e = flying(since_bang(Moment { take, t }), 0.62).origin
+            // Already swinging down when the shot starts, and at the basket before the egg is: the checks of the towel must not race past.
+            let k = track([(-0.4, -0.22), (0.0, 0.0), (0.4, 0.22), (0.9, 0.52), (1.35, 0.80), (1.8, 0.94), (2.6, 1.0)], t)
+            View { eye: v(-0.560, 0.112, 0.045), aim: v(-0.318, 0.312, -0.120).lerp(v(-0.402, 0.165, -0.130), k), sharp: e.add(v(-0.008, 0.0, 0.012)), lens: 21.0, stop: 9.0, hand: 1.0 }
+        }
+        .Landing => View { eye: v(-0.300, 0.205, 0.120), aim: v(-0.452, 0.044, -0.118), sharp: NEST.add(v(0.01, 0.0, 0.016)), lens: 42.0, stop: 9.0, hand: 0.8 }
+        .Hatch => View { eye: path([(0.0, v(-0.352, 0.134, 0.022)), (3.4, v(-0.376, 0.116, -0.014)), (5.4, v(-0.382, 0.112, -0.022)), (11.25, v(-0.388, 0.108, -0.032))], t), aim: path([(0.0, v(-0.458, 0.063, -0.128)), (4.9, v(-0.459, 0.068, -0.128)), (5.8, v(-0.460, 0.084, -0.129)), (11.25, v(-0.460, 0.087, -0.129))], t), sharp: path([(0.0, NEST.add(v(0.012, 0.0, 0.018))), (5.3, NEST.add(v(0.012, 0.0, 0.018))), (5.6, NEST.add(v(0.008, 0.024, 0.012))), (11.25, NEST.add(v(0.008, 0.024, 0.012)))], t), lens: 36.0, stop: 11.0, hand: 0.35 }
+        .Tray => View { eye: v(-0.020 - 0.004 * t, 0.092, 0.500 - 0.006 * t), aim: v(-0.192, 0.042, 0.110), sharp: v(-0.078, 0.055, 0.202), lens: 38.0, stop: 9.0, hand: 0.4 }
+        .Title => View { eye: v(-0.066, 0.222 - 0.0035 * t, 0.206 - 0.0030 * t), aim: v(-0.079, 0.064, 0.0705), sharp: v(-0.079, 0.066, 0.072), lens: 46.0, stop: 26.0, hand: 0.25 }
+    }
+}
+
+/// The crumb of flour that drifts into the flame, `t` seconds into its shot.
+priv fn crumb_at(t: f32) -> bloodshot.V3 {
+    let x = std.f32.min(t / 0.92, 1.0)
+    v(mix(0.7805, 0.8015, x), 0.0475 - 0.0040 * x + 0.0008 * std.f32.sin(t * 5.0), 0.004)
+}
+
+/// The pose of the egg in a shot, `t` seconds in.
+priv fn hero_at(take: Take, t: f32) -> bloodshot.Transform3D {
+    match take {
+        .Victims => {
+            // It hears something, twice.
+            let lean = 0.075 * wobble(t - 4.15, 3.6, 0.28) + 0.05 * wobble(t - 4.75, 4.1, 0.25)
+            in_cup(lean, 0.9, 0.0)
+        }
+        .Burner => {
+            let scare = soft(1.45, 1.55, t)
+            in_cup(-0.16 * scare + 0.030 * scare * shiver(t, 0.7), 0.0, 0.030 * scare * shiver(t, 2.9))
+        }
+        .Escape => {
+            let e = EIGHTH
+            let b0: f32 = 0.50
+            if t < b0 + 4.0 * e {
+                // Rocks to and fro in its cup, harder every time, then crouches.
+                let s = track([(b0 - 0.10, 0.0), (b0 + 0.04, 0.13), (b0 + e + 0.04, -0.17), (b0 + 2.0 * e + 0.04, 0.24), (b0 + 3.0 * e + 0.04, -0.20), (b0 + 4.0 * e, 0.16)], t)
+                return in_cup(s, 1.35, 0.0)
+            }
+            let up = b0 + 4.0 * e
+            let down = b0 + 6.0 * e
+            if t < down {
+                let x = (t - up) / (down - up)
+                let from = in_cup(0.16, 1.35, 0.0)
+                let p = leap(from.origin, TOUCHDOWN.add(v(0.0, EGG_HALF, 0.0)), 0.020, x)
+                return placed(p, spin(v(0.7, 0.0, -0.7), 0.16 * (1.0 - x) + 0.10 * std.f32.sin(x * std.f32.PI)))
+            }
+            let q = t - down
+            let steps = [b0 + 8.0 * e, b0 + 9.0 * e, b0 + 10.0 * e, b0 + 12.0 * e, b0 + 13.0 * e, b0 + 14.0 * e]
+            if t < steps[0] - 0.13 { return standing(TOUCHDOWN, heading(0.6), 0.17 * wobble(q + 0.06, 3.4, 0.17), 0.0) }
+            sneak(TOUCHDOWN, v(0.116, 0.0, 0.176), steps, t, 0.20)
+        }
+        .Blade => {
+            let e = EIGHTH
+            let b0: f32 = 0.43
+            let beats = [b0, b0 + e, b0 + 2.0 * e, b0 + 3.0 * e, b0 + 4.0 * e, b0 + 5.0 * e, b0 + 6.0 * e, b0 + 7.0 * e]
+            let a = v(0.006, 0.0, 0.070)
+            let stop = v(-0.148, 0.0, 0.056)
+            if t < b0 + 8.0 * e - 0.13 { return sneak(a, stop, beats, t, 0.20) }
+            // It has seen itself in the steel. A look, a shudder, and off it goes.
+            let c = b0 + 8.0 * e
+            let away = [c + 4.0 * e, c + 4.0 * e + 0.15, c + 5.0 * e, c + 5.0 * e + 0.15, c + 6.0 * e, c + 6.0 * e + 0.15]
+            if t < away[0] - 0.13 {
+                let look = snap(ramp(c, c + 0.14, t))
+                return standing(stop, heading(-1.45), 0.26 * look + 0.020 * shiver(t, 1.0) * soft(c + 0.45, c + 0.6, t), 0.0)
+            }
+            sneak(stop, v(-0.300, 0.0, 0.064), away, t, 0.16)
+        }
+        .Bonk => {
+            // Backing away from the stove, looking the wrong way.
+            let hit: f32 = 0.36
+            let far = v(-0.560, 0.0, 0.030)
+            let at = v(-0.6515, 0.0, 0.004)
+            if t < hit { return sneak(far, at, [hit - 2.0 * EIGHTH, hit - EIGHTH, hit], t, 0.14) }
+            let q = t - hit
+            let look = snap(ramp(0.62, 0.78, q))
+            standing(at.add(v(0.0035 * std.f32.exp(-q / 0.05), 0.0, 0.0)), v(1.0, 0.0, 0.0), 0.15 * wobble(q + 0.03, 4.2, 0.13) + 0.16 * look, 0.0)
+        }
+        .Topple => standing(v(-0.6515, 0.0, 0.004), v(1.0, 0.0, 0.0), 0.16 + 0.012 * shiver(t, 3.0), 0.0)
+        .Burst => {
+            // It jumps clear as the bag comes down, lands on its side and runs.
+            let a = v(-0.6515, 0.0, 0.004)
+            if t < 0.10 { return standing(a, v(1.0, 0.0, 0.0), 0.16 + 0.012 * shiver(t + 1.6, 3.0), 0.0) }
+            let up = 0.10f32
+            let down = 0.62f32
+            let b = v(-0.540, 0.0, 0.078)
+            if t < down {
+                let x = (t - up) / (down - up)
+                let p = leap(v(a.x + 0.004, EGG_HALF, a.z), v(b.x, EGG_WIDE, b.z), 0.030, x)
+                let end = rolling(b, 0.0, 0.0, 0.0, 0.0)
+                return placed(p, turned(standing(a, v(1.0, 0.0, 0.0), 0.16, 0.0), end, soft(0.0, 0.92, x)))
+            }
+            let q = t - down
+            rolling(b.add(v(0.112 * q, 0.0, 0.010 * q)), 0.09, 0.112 * q, 0.10 * std.f32.sin(q * 5.0), 0.0060 * bounce(q, 0.20))
+        }
+        .Chase => {
+            let far = 0.153 * t + 0.010 * std.f32.sin(t * 2.1)
+            let hop = 0.0090 * bounce(t - 0.35, 0.32) + 0.0120 * bounce(t - 1.55, 0.36)
+            rolling(v(-0.420 + far, 0.0, 0.086 + 0.012 * std.f32.sin(t * 1.7)), 0.07 * std.f32.cos(t * 1.7), far, 0.16 * std.f32.sin(t * 3.1), hop)
+        }
+        .Wake => {
+            let far = 0.187 * t
+            let z = track([(0.0, 0.098), (0.9, 0.168), (1.7, 0.176), (2.45, 0.130)], t)
+            let hop = 0.0100 * bounce(t - 0.55, 0.30) + 0.0080 * bounce(t - 1.62, 0.28)
+            rolling(v(-0.020 + far, 0.0, z), 0.0, far * 1.06, 0.18 * std.f32.sin(t * 3.4 + 1.0), hop)
+        }
+        .Skid => {
+            // Up the lip of the hob, brakes on, and it stands up a hand's breadth from the fire.
+            let stop = 0.92f32
+            let x = std.f32.min(t / stop, 1.0)
+            let go = 0.255 * (1.0 - (1.0 - x) * (1.0 - x) * (1.0 - 0.15 * x))
+            let at = v(0.505 + go, 0.0125 * soft(0.592, 0.606, 0.505 + go), 0.072 - 0.062 * soft(0.0, 1.0, x))
+            let lift = 0.0070 * bounce(t - 0.30, 0.16)
+            let roll = rolling(at, -0.20 * (1.0 - x), go, 0.25 * std.f32.sin(t * 4.0) * (1.0 - x), lift)
+            if t < stop - 0.12 { return roll }
+            let up = standing(at, v(1.0, 0.0, 0.0), 0.42 * wobble(t - stop + 0.02, 2.7, 0.22) - 0.10 * soft(stop, stop + 0.4, t), 0.0)
+            let k = soft(stop - 0.12, stop + 0.10, t)
+            placed(roll.origin.lerp(up.origin, k), turned(roll, up, k))
+        }
+        .Halt => {
+            // Fire on one side, avalanche on the other. A look at each.
+            let back = snap(ramp(0.75, 0.92, t)) - snap(ramp(1.45, 1.60, t))
+            standing(LEDGE, v(1.0, 0.0, 0.0), -0.10 - 0.13 * back + 0.05 * snap(ramp(1.45, 1.60, t)) + 0.006 * shiver(t, 2.0) * (1.0 + soft(1.7, 2.2, t)), 0.0)
+        }
+        .Tremble => standing(LEDGE, v(1.0, 0.0, 0.0), -0.05 + 0.014 * shiver(t, 4.0), 0.020 * shiver(t, 6.0))
+        .Spark => standing(LEDGE, v(1.0, 0.0, 0.0), -0.05 + 0.007 * shiver(t, 4.0), 0.0)
+        .Hush => standing(LEDGE, v(1.0, 0.0, 0.0), -0.05 - 0.20 * snap(ramp(0.35, 0.52, t)) + 0.005 * shiver(t, 5.0), 0.0)
+        .Ignite | .Flight | .Fall => {
+            let s = since_bang(Moment { take, t })
+            if s < KICK { standing(LEDGE, v(1.0, 0.0, 0.0), -0.25, 0.0) } else { flying(s, if take is .Fall { 0.62 } else { BOW }) }
+        }
+        .Landing => landing(t)
+        .Hatch => nested(t)
+        .Tray | .Title => standing(v(0.0, -1.0, 0.0), v(1.0, 0.0, 0.0), 0.0, 0.0)
+    }
+}
+
+/// One hop of `long` seconds, 0 to 1 to 0.
+priv fn bounce(t: f32, long: f32) -> f32 {
+    let x = t / long
+    if x <= 0.0 || x >= 1.0 { 0.0 } else { 4.0 * x * (1.0 - x) }
+}
+
+/// The turn between two poses, without their places.
+priv fn turned(a: bloodshot.Transform3D, b: bloodshot.Transform3D, k: f32) -> bloodshot.Transform3D {
+    // Relative rotation as axis and angle, then a share of it.
+    let q = [a.x.dot(b.x) + a.y.dot(b.y) + a.z.dot(b.z)]
+    let angle = std.f32.acos(std.f32.clamp((q[0] - 1.0) * 0.5, -1.0, 1.0))
+    let raw = a.x.cross(b.x).add(a.y.cross(b.y)).add(a.z.cross(b.z))
+    let flat = bloodshot.Transform3D { origin: v(0.0, 0.0, 0.0), ..a }
+    if angle < 0.0005 || raw.length() < 0.0001 { flat } else { flat.rotated_about(raw.unit(), angle * k) }
+}
+
+/// The egg in its cup, leaning `lean` along `way` and `side` across it. It turns about a point low in the cup.
+priv fn in_cup(lean: f32, way: f32, side: f32) -> bloodshot.Transform3D {
+    let d = heading(way)
+    let turn = spin(v(d.z, 0.0, -d.x), lean).compose(spin(d, side))
+    let pivot = v(0.0, -0.0150, 0.0)
+    placed(LAST_EGG.add(pivot).sub(turn.vector(pivot)), turn)
+}
+
+/// How far the flour bag has tipped over, in radians.
+priv fn bag_lean(take: Take, t: f32) -> f32 {
+    match take {
+        .Bonk => 0.050 * wobble(t - 0.38, 1.5, 0.9)
+        .Topple => {
+            // It hangs, thinks about it, and goes.
+            let s = 0.055 * std.f32.sin(TAU * 0.62 * (t + 0.10)) * (1.0 - soft(0.55, 0.85, t))
+            let g = std.f32.max(t - 0.55, 0.0)
+            s + 0.06 * soft(0.5, 0.8, t) + 0.85 * g * g * (1.0 + 0.9 * g)
+        }
+        _ => 0.0
+    }
+}
+
+/// How dusty the air is: a morning kitchen, then a kitchen a kilo of flour went off in.
+priv fn haze_of(take: Take, t: f32) -> f32 {
+    match take { .Fall => 0.10, .Landing => 0.09, .Hatch => mix(0.09, 0.05, soft(0.0, 5.0, t)), .Tray | .Title => 0.06, .Spark | .Tremble | .Hush => 0.03, _ => 0.06 }
+}
+
+/// How much flour lies on everything.
+priv fn dust_of(take: Take) -> f32 {
+    match take { .Ignite | .Flight | .Fall => 0.80, .Landing | .Hatch => 0.85, .Tray | .Title => 0.0, _ => 0.0 }
+}
+
+/// How bright the igniter's arc is: three dry clicks before the gas catches.
+priv fn arc_of(t: f32) -> f32 {
+    let on = 0.0f32
+    for start in [0.540f32, 0.915, 1.332] { if t >= start { on = std.f32.exp(-(t - start) / 0.018) } }
+    on
+}
+
+/// Everything in a shot but the camera and the egg, from `a` to `b` when the shutter closes.
+priv fn dress_take(mut s: bloodshot.Scene3D, r: Rig, a: Moment, b: Moment, cloth: bloodshot.MeshId) {
+    let k = r.set
+    let dust = dust_of(a.take)
+    draw_kitchen(mut s, k, Dressing { dust, close: a.take is .Title })
+    // By Monday the counter is clear.
+    let monday = a.take is .Tray || a.take is .Title
+    if !monday { draw_block(mut s, k, dust) }
+    draw_basket(mut s, k, cloth, dust)
+    if dust > 0.5 { s.instance(k.drifts, bloodshot.Transform3D {}, k.flour.clone()) }
+    if dust > 0.5 && r.leavings is .Some(d) { draw_leavings(mut s, d, k.flour) }
+    if !(monday || a.take is .Landing || a.take is .Hatch) { draw_breakfast(mut s, k, r.eggs, dust, a, b) }
+    if a.take is .Burner && arc_of(a.t) > 0.01 {
+        // A crooked thread of light from the pin to the ring.
+        let points: [bloodshot.V3; 5] = [v(BURNER.x - 0.0405, 0.0268, 0.0100), v(BURNER.x - 0.0398, 0.0279, 0.0088), v(BURNER.x - 0.0386, 0.0272, 0.0094), v(BURNER.x - 0.0376, 0.0281, 0.0080), v(BURNER.x - 0.0362, 0.0276, 0.0078)]
+        for i in 0u64..4u64 {
+            let along = points[i + 1u64].sub(points[i])
+            s.instance(r.trims.ray, bloodshot.Transform3D.align_y(points[i].add(along.mul(0.5)), along.unit()).scaled(1.0, 1.0, 1.0), bloodshot.Material3D { albedo: grey(0.0), emission: v(0.55, 0.75, 1.0).mul(900.0 * arc_of(a.t)) })
+        }
+    }
+    if a.take is .Ignite && a.t < 0.62 {
+        let n = bloodshot.Noise { seed: 3u32 }
+        s.instance(k.tongues, placed(BURNER.sub(v(0.0, 0.0022, 0.0)), spin(v(0.0, 1.0, 0.0), 0.02)).scaled(1.0, 1.0 + 0.10 * n.simplex3(a.t * 9.0, 4.0, 0.0).value, 1.0), k.fire.clone())
+    }
+    match a.take {
+        .Bonk | .Topple => {
+            let p = bag_lean(a.take, a.t)
+            draw_tower(mut s, k, p, 0.0)
+            draw_bag_moving(mut s, k, bag_tipped(p), bag_tipped(bag_lean(b.take, b.t)))
+        }
+        .Burst => {
+            draw_tower(mut s, k, 0.0, 0.0)
+            draw_bag_moving(mut s, k, bag_falling(a.t), bag_falling(b.t))
+        }
+        .Victims | .Burner | .Escape | .Blade => {
+            draw_tower(mut s, k, 0.0, 0.0)
+            draw_bag(mut s, k, bag_pose(0.0), 0.0)
+        }
+        _ => draw_tower(mut s, k, 0.0, dust)
+    }
+}
+
+/// When the bag meets the counter in its shot.
+priv const SLAM: f32 = 0.28
+
+/// The bag coming down nose first where the egg stood, and slumping over.
+priv fn bag_falling(t: f32) -> bloodshot.Transform3D {
+    let left = std.f32.max(SLAM - t, 0.0)
+    let since = std.f32.max(t - SLAM, 0.0)
+    let nose = v(-0.645 + 0.10 * left * -1.0, 2.2 * left - 4.9 * left * left, -0.036)
+    let turn = 2.45 - 1.5 * left - 0.80 * (1.0 - std.f32.exp(-since / 0.16))
+    let up = spin(v(0.0, 0.0, -1.0), turn)
+    // The top corner touches first.
+    let crush = 1.0 - 0.30 * (1.0 - std.f32.exp(-since / 0.03))
+    let axis = up.vector(v(0.0, 1.0, 0.0))
+    let q = up.compose(spin(v(0.0, 1.0, 0.0), 0.42)).scaled(1.0, crush, 1.0)
+    placed(nose.add(v(0.0, 0.030 * std.f32.abs(std.f32.sin(turn)), 0.0)).sub(axis.mul(BAG_TALL * crush)), q)
+}
+
+/// The bag turning over its lower front edge on top of the bowl.
+priv fn bag_tipped(lean: f32) -> bloodshot.Transform3D {
+    let rest = bag_pose(0.0)
+    let edge = TOWER_AT.add(v(0.034, 0.2035, 0.012))
+    let axis = v(0.30, 0.0, -1.0).unit()
+    let turn = spin(axis, lean)
+    let slid = 0.055 * std.f32.max(lean - 0.7, 0.0)
+    placed(edge.add(turn.vector(rest.origin.sub(edge))).add(v(slid * 0.6, -slid * 1.2, slid * 0.2)), turn.compose(bloodshot.Transform3D { origin: v(0.0, 0.0, 0.0), ..rest }))
+}
+
+priv fn draw_bag_moving(mut s: bloodshot.Scene3D, k: Kitchen, a: bloodshot.Transform3D, b: bloodshot.Transform3D) {
+    s.moving_instance_trs(k.bag, a, b, k.bag_print.clone())
+    s.moving_instance_trs(k.bag_top, a, b, k.bag_paper.clone())
+}
+
+/// The chopping board with a cleaver struck into it, between an onion and a lemon.
+priv fn draw_block(mut s: bloodshot.Scene3D, k: Kitchen, dust: f32) {
+    let at = v(-0.130, 0.0, -0.082)
+    // Its right end stops short of the mixing bowl.
+    place(mut s, k.board, bloodshot.Transform3D.at(at.add(v(-0.023, 0.0, 0.0))).yaw(0.06).scaled(0.80, 0.42, 0.92), dust)
+    draw_knife(mut s, k, placed(at.add(v(0.004, 0.0125, 0.040)), spin(v(0.0, 1.0, 0.0), 0.05).compose(spin(v(0.0, 0.0, 1.0), 0.035)).compose(spin(v(1.0, 0.0, 0.0), 0.125))), dust)
+    place(mut s, k.onion, moved(at.add(v(-0.142, 0.0160, -0.018)), 0.4, 0.88), dust)
+    place(mut s, k.lemon, bloodshot.Transform3D.at(at.add(v(0.107, 0.0450, -0.068))).compose(spin(v(0.0, 0.0, 1.0), 1.45)).compose(spin(v(0.0, 1.0, 0.0), 0.8)).scaled(0.9, 0.9, 0.9), dust)
+}
+
+/// A mirror, until there is `dust` on it.
+priv fn draw_knife(mut s: bloodshot.Scene3D, k: Kitchen, at: bloodshot.Transform3D, dust: f32) {
+    s.instance(k.knife.blade, at, bloodshot.Material3D { albedo: v(0.74, 0.735, 0.72), metallic: 1.0 - 0.9 * dust, roughness: mix(0.055, 0.70, dust), anisotropy: 0.30 * (1.0 - dust), weather: bloodshot.Weathering { roughness_breakup: 0.22, scale: 45.0 } })
+    // The handle runs on from the top corner of the blade.
+    let hold = at.compose(placed(v(BLADE_LONG * 0.5 + 0.004, BLADE_TALL - 0.0150, 0.0), spin(v(0.0, 0.0, 1.0), -1.50)))
+    s.instance(k.knife.grip, hold, bloodshot.Material3D { albedo: v(0.080, 0.040, 0.020), roughness: 0.38, clearcoat: 0.25, weather: bloodshot.Weathering { mottle: 0.4, roughness_breakup: 0.3, scale: 120.0 } })
+    for y in [0.022f32, 0.056, 0.090] {
+        s.instance(k.knife.rivet, hold.compose(placed(v(0.0095, y, 0.0), spin(v(1.0, 0.0, 0.0), std.f32.PI * 0.5))).scaled(0.0030, 0.0181, 0.0030), brass(0.22))
+    }
+}
+
+/// Light for a shot: the same dawn everywhere, plus the flame once it burns.
+priv fn light_take(mut s: bloodshot.Scene3D, r: Rig, take: Take, t: f32) {
+    let way = match take { .Landing | .Hatch => v(0.42, -0.50, 0.62), .Tray | .Title => v(0.50, -0.50, 0.60), .Skid | .Halt | .Tremble | .Spark | .Hush | .Ignite | .Flight | .Fall => v(0.80, -0.40, 0.48), _ => SUNWARD }
+    let deep = match take { .Skid | .Halt | .Tremble | .Spark | .Hush => 2.4f32, _ => 1.0 }
+    light_kitchen(mut s, r.set, Daybreak { sun: r.look.sun, sky: r.look.sky, room: r.look.room * deep, way })
+    if has_flame(take) {
+        // Morning light from the far side of the room, so the face of the wave has a shape.
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: v(1.45, 0.75, 1.10), target: v(0.60, 0.16, 0.0), width: 0.30, height: 0.45, flux: v(1.0, 0.90, 0.78).mul(1.5), one_sided: true, cast_shadow: false, specular_scale: 0.0 })
+    }
+    if take is .Burner && arc_of(t) > 0.01 {
+        s.point_light(r.set.panel, bloodshot.PointLight3D { position: v(BURNER.x - 0.0390, 0.0285, 0.0095), intensity: v(0.42, 0.62, 1.0).mul(0.085 * arc_of(t)), softening2: 0.00001, specular_scale: 1.0 })
+        s.point_light(r.set.panel, bloodshot.PointLight3D { position: v(BURNER.x - 0.0390, 0.0560, 0.0300), intensity: v(0.42, 0.62, 1.0).mul(0.020 * arc_of(t)), softening2: 0.0004, specular_scale: 0.0 })
+    }
+    if take is .Bonk || take is .Topple {
+        // The corner by the tower gets no sun; a white wall somewhere does its best.
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: v(-0.36, 0.42, 0.62), target: v(-0.74, 0.14, 0.0), width: 0.40, height: 0.40, flux: v(1.0, 0.90, 0.76).mul(2.6), one_sided: true, cast_shadow: false, specular_scale: 0.2 })
+    }
+    if take is .Tray {
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: v(0.030, 0.085, 0.420), target: v(-0.075, 0.055, 0.190), width: 0.10, height: 0.08, flux: v(1.0, 0.77, 0.50).mul(2.1), one_sided: true, cast_shadow: false, specular_scale: 0.3 })
+    }
+    if take is .Landing {
+        // Plain daylight from the room, or the flour in the basket's shadow goes the colour of sand.
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: v(-1.02, 0.26, 0.56), target: v(-0.54, 0.0, 0.10), width: 0.34, height: 0.30, flux: v(0.92, 0.97, 1.06).mul(2.1), one_sided: true, cast_shadow: false, specular_scale: 0.2 })
+        // What is left of the fire, somewhere off to the right.
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: v(0.10, 0.30, 0.02), target: NEST, width: 0.25, height: 0.25, flux: v(1.0, 0.36, 0.07).mul(6.0 * std.f32.exp(-t / 0.70) * (1.0 + 0.25 * std.f32.sin(t * 31.0) * std.f32.sin(t * 17.0 + 1.0))), one_sided: true, cast_shadow: false, specular_scale: 0.2 })
+    }
+    if take is .Hatch {
+        // The sunny counter gives some light back into its face.
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: v(-0.420, 0.170, 0.060), target: NEST.add(v(0.0, 0.03, 0.0)), width: 0.075, height: 0.085, flux: v(1.0, 0.78, 0.52).mul(0.60), one_sided: true, cast_shadow: false, specular_scale: 0.4 })
+    }
+    if take is .Flight || take is .Fall {
+        // The fire at its back, the window in its face.
+        let e = hero_at(take, t).origin
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: e.add(v(0.26, -0.10, -0.05)), target: e, width: 0.20, height: 0.24, flux: v(1.0, 0.33, 0.05).mul(9.0), one_sided: true, cast_shadow: false, specular_scale: 0.3 })
+        s.push_area_light(r.set.panel, bloodshot.AreaLight { position: e.add(v(-0.44, 0.26, 0.02)), target: e, width: 0.24, height: 0.24, flux: v(1.0, 0.94, 0.84).mul(3.2), one_sided: true, cast_shadow: false, specular_scale: 0.3 })
+    }
+    let glow = match take {
+        .Burner => soft(1.47, 1.60, t) * (1.0 + 1.6 * std.f32.exp(-std.f32.max(t - 1.5, 0.0) / 0.15))
+        .Victims | .Landing | .Hatch | .Tray | .Title => 0.0
+        _ => 1.0
+    }
+    if glow > 0.0 {
+        let n = bloodshot.Noise { seed: 8u32 }
+        let k = glow * (1.0 + 0.10 * n.simplex3(t * 7.0, 0.0, 0.0).value)
+        s.point_light(r.set.panel, bloodshot.PointLight3D { position: v(BURNER.x, BURNER.y + 0.030, BURNER.z), intensity: v(0.10, 0.36, 1.0).mul(0.020 * k), softening2: 0.0004, specular_scale: 0.0 })
+    }
+}
+
+priv fn paint_film(r: Rig, t: f32, mut stage: bloodshot.Stage) {
+    let f = (t * 24.0 + 0.001).to_u32()
+    let (shot, from) = shot_at(f)
+    let s = t - from.to_f32() / 24.0
+    let s2 = s + stage.shutter_s
+    let q = breathe(view_of_take(shot.take, s), t)
+    let q2 = breathe(view_of_take(shot.take, s2), t + stage.shutter_s)
+    stage.scene3d.begin_shutter(camera_of(q), camera_of(q2), trace(r, haze_of(shot.take, s), t))
+    light_take(mut stage.scene3d, r, shot.take, s)
+    let cloth = r.set.cloth
+    for c in r.cloths { if c.0 == f { cloth = c.1 } }
+    dress_take(mut stage.scene3d, r, Moment { take: shot.take, t: s }, Moment { take: shot.take, t: s2 }, cloth)
+    match shot.take {
+        .Hatch => draw_hatch(mut stage.scene3d, r, s, s2)
+        .Tray => draw_revolt(mut stage.scene3d, r, s, s2)
+        .Title => draw_title(mut stage.scene3d, r, s, s2)
+        _ => stage.scene3d.moving_instance_trs(r.eggs.whole, hero_at(shot.take, s), hero_at(shot.take, s2), bloodshot.Material3D { weather: dusted(if shot.take is .Landing { 0.3 } else { 0.0 }), ..r.eggs.skins[0].clone() })
+    }
+    if shot.take is .Spark { draw_spark(mut stage.scene3d, r, s) }
+    if shot.take is .Landing { draw_snow(mut stage.scene3d, s) }
+    if shot.take is .Hatch { draw_snow(mut stage.scene3d, s + 3.0) }
+    for c in r.clouds { if c.0 == f { stage.scene3d.instance(c.1.hull, bloodshot.Transform3D {}, c.1.mat.clone()) } }
+    let hot = cloud_of(shot.take) is .Some(("boom", _))
+    let crumb = if hot { bloodshot.Material3D { albedo: grey(0.03), roughness: 0.9, emission: v(1.0, 0.30, 0.045).mul(60.0) } } else { bloodshot.Material3D { albedo: v(0.93, 0.92, 0.89), roughness: 0.95, specular_weight: 0.3, diffuse_transmission: 0.5 } }
+    for c in r.grains { if c.0 == f { stage.scene3d.sphere_cloud(c.1, bloodshot.Transform3D {}, crumb.clone()) } }
+    stage.set_cinema_grade(print_of(shot.take, s, f))
+}
+
+/// The print of a shot: how far it is opened or closed, in stops, and its contrast.
+priv fn timing(take: Take, t: f32) -> (f32, f32) {
+    match take {
+        // Down from the white bowl into the shade where the last egg sits.
+        .Victims => (mix(0.05, 0.42, soft(0.9, 3.0, t)), 1.36)
+        // The eye gives way when the gas catches, then gets used to it.
+        .Burner => (track([(0.0, 0.38), (1.45, 0.38), (1.62, -0.30), (2.05, -0.25), (2.9, 0.16)], t), 1.30)
+        .Escape => (0.42, 1.38)
+        .Blade => (0.16, 1.40)
+        .Bonk => (0.34, 1.36)
+        .Topple => (0.22, 1.36)
+        .Burst => (0.36, 1.40)
+        .Chase => (0.18, 1.42)
+        .Wake => (0.20, 1.40)
+        .Skid => (0.60, 1.36)
+        .Halt => (0.38, 1.38)
+        .Tremble => (0.24, 1.36)
+        .Spark => (-0.45, 1.30)
+        .Hush => (0.28, 1.36)
+        .Ignite => (0.30, 1.50)
+        .Flight => (0.38, 1.46)
+        .Fall => (0.0, 1.42)
+        .Landing => (-0.16, 1.30)
+        .Hatch => (-0.12, 1.30)
+        .Tray => (0.02, 1.36)
+        .Title => (-0.10, 1.34)
+    }
+}
+
+/// The print stock: light spills a little round the brightest things, and leaves some red behind in the film.
+priv fn print_of(take: Take, t: f32, frame: u32) -> bloodshot.gpu.CinemaGrade {
+    bloodshot.gpu.CinemaGrade {
+        log_contrast: timing(take, t).1, subtractive_sat: 0.3, vignette: 0.20, grain: 0.012, grain_seed: frame + 1u32
+        bloom_threshold: 1.1, bloom_intensity: 0.10, bloom_radius_px: 30.0, pyramid_bloom: true, star_intensity: 0.0, halation_threshold: 1.35, halation_intensity: 0.06
+    }
+}
+
+/// The last pass: every rendered plate again, printed and captioned.
+priv fn finish(r: Rig, t: f32, mut stage: bloodshot.Stage) {
+    let f = (t * 24.0 + 0.001).to_u32()
+    let (shot, from) = shot_at(f)
+    let s = t - from.to_f32() / 24.0
+    stage.stream_plate(r.plates, f.to_u64(), timing(shot.take, s).0)
+    stage.set_cinema_grade(print_of(shot.take, s, f))
+}
+
+/// Folder of a shot's baked cloud and the number of its first frame, if it has one.
+priv fn cloud_of(take: Take) -> Option<(str, u32)> {
+    match take {
+        .Burst => .Some(("burst", 0u32)), .Chase => .Some(("chase", 0u32)), .Wake => .Some(("wake", 0u32))
+        .Skid => .Some(("skid", 0u32)), .Halt => .Some(("skid", 42u32)), .Tremble => .Some(("skid", 96u32)), .Spark => .Some(("skid", 132u32)), .Hush => .Some(("skid", 172u32))
+        .Ignite => .Some(("boom", 0u32)), .Flight => .Some(("boom", 60u32)), .Fall => .Some(("boom", 130u32)), .Landing => .Some(("plop", 0u32)), .Hatch => .Some(("plop", 72u32))
+        _ => .None
+    }
+}
+
+/// The flight lasts longer than the fire does, so the exposure of the flames follows them down.
+priv fn heat_of(take: Take, t: f32) -> f32 {
+    match take { .Flight => mix(2.7, 5.2, soft(0.0, 2.6, t)), .Fall => 4.2, _ => 1.0 }
+}
+
+/// Is the gas burning in this shot?
+priv fn has_flame(take: Take) -> bool {
+    match take { .Skid | .Halt | .Tremble | .Spark | .Hush => true, _ => false }
+}
+
+/// Volumes for the frames about to be rendered: the burner's flame, and whatever the solver baked.
+priv fn clouds_for(mut g: bloodshot.Geometry3D, first: u32, last: u32, step: u32, dust: Dust) -> Vec<(u32, Cloud)> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let out: Vec<(u32, Cloud)> = []
+    for f in first..last {
+        if step > 1u32 && (f - first) % step != 0u32 { continue }
+        let (shot, from) = shot_at(f)
+        let s = (f - from).to_f32() / 24.0
+        if shot.take is .Burner && s > 1.45 { out.push((f, blue_flame(mut g, s - 1.45, s)?)) }
+        if has_flame(shot.take) { out.push((f, blue_flame(mut g, 9.0, f.to_f32() / 24.0)?)) }
+        if cloud_of(shot.take) is .Some((name, start)) {
+            let n = four(start + f - from)
+            let file = "target/vol/$name/$n.vol"
+            if std.sys.Fs.exists(file) ?? false { out.push((f, baked_cloud(mut g, file, Dust { glow: dust.glow * heat_of(shot.take, s), scatter: dust.scatter * match shot.take { .Landing => 0.9 * std.f32.exp(-std.f32.max(s - 0.25, 0.0) / 1.15), .Hatch => 0.9 * std.f32.exp(-(s + 2.75) / 1.15), _ => 1.0 }, ..dust })?)) }
+        }
+    }
+    out
+}
+
+/// Loose grains for the same frames.
+priv fn grains_for(first: u32, last: u32, step: u32) -> Vec<(u32, bloodshot.SphereCloud3D)> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let out: Vec<(u32, bloodshot.SphereCloud3D)> = []
+    for f in first..last {
+        if step > 1u32 && (f - first) % step != 0u32 { continue }
+        let (shot, from) = shot_at(f)
+        let .Some((name, start)) = cloud_of(shot.take) else { continue }
+        let n = four(start + f - from)
+        let file = "target/vol/$name/$n.grn"
+        if std.sys.Fs.exists(file) ?? false { out.push((f, loose(file, name == "boom", if shot.take is .Flight || shot.take is .Fall { 0.62 } else { 1.0 })?)) }
+    }
+    out
+}
+
+/// The towel as the egg drops into it.
+priv fn cloths_for(mut g: bloodshot.Geometry3D, first: u32, last: u32, step: u32) -> Vec<(u32, bloodshot.MeshId)> {
+    let out: Vec<(u32, bloodshot.MeshId)> = []
+    let lying: Option<bloodshot.MeshId> = .None
+    for f in first..last {
+        if step > 1u32 && (f - first) % step != 0u32 { continue }
+        let (shot, from) = shot_at(f)
+        let t = (f - from).to_f32() / 24.0
+        if shot.take is .Landing { out.push((f, g.add(cloth_mesh(press_of(landing(t), sag_at(t)))))) }
+        if shot.take is .Hatch {
+            let id = lying ?? g.add(cloth_mesh(press_of(nested(0.0), SAG)))
+            lying = .Some(id)
+            out.push((f, id))
+        }
+    }
+    out
+}

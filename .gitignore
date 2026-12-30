@@ -1,0 +1,9 @@
+/bloodshot/
+/bloodshot.part/
+/free-range-assets.tar*
+/assets/originals/
+/bake/flour
+/bake/out/
+/bake/*.json
+/render/steady
+.DS_Store

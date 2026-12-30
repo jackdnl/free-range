@@ -1,0 +1,14 @@
+{
+  "dir": "target/negative", "size": "1920x1080", "scale": "2", "step": 1, "negative": true, "chunk": 16, "plain": 64,
+  "bin": "target/free_range",
+  "env": { "BLOODSHOT_DENOISE_AUX": "prefilter" },
+  "masks": "target/masks",
+  "base": { "spp": 48, "bounces": 6, "vn": 20 },
+  "per": {
+    "Victims": { "spp": 48, "bounces": 8 }, "Burner": { "spp": 48 }, "Escape": { "spp": 48 }, "Blade": { "spp": 48 }, "Bonk": { "spp": 48 }, "Topple": { "spp": 48 },
+    "Burst": { "spp": 24, "vn": 32 }, "Chase": { "spp": 16, "vn": 24 }, "Wake": { "spp": 16, "vn": 24 }, "Skid": { "spp": 16 }, "Halt": { "spp": 20 }, "Tremble": { "spp": 20 }, "Spark": { "spp": 24 }, "Hush": { "spp": 20 },
+    "Ignite": { "spp": 18 }, "Flight": { "spp": 20 }, "Fall": { "spp": 20 },
+    "Landing": { "spp": 36 }, "Hatch": { "spp": 32, "bounces": 11 }, "Tray": { "spp": 36, "bounces": 11 }, "Title": { "spp": 48 }
+  },
+  "order": ["Victims", "Burner", "Escape", "Blade", "Bonk", "Topple", "Burst", "Chase", "Wake", "Skid", "Halt", "Tremble", "Spark", "Hush", "Ignite", "Flight", "Fall", "Landing", "Hatch", "Tray", "Title"]
+}

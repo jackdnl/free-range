@@ -1,0 +1,96 @@
+/// The loose things: what the avalanche carries along, and what the explosion throws about.
+namespace bloodshot.free_range
+
+/// A point in one shot.
+@derive(Copy)
+priv struct Moment { take: Take, t: f32 }
+
+/// From the bang to the landing everything runs this much slower than life.
+priv const SLOW: f32 = 10.6
+/// Seconds of screen time between the start of the first blast shot and the egg leaving the counter.
+priv const KICK: f32 = 0.42
+/// How long the egg is in the air, in real seconds.
+priv const AIRBORNE: f32 = 0.686
+/// Where the egg stands when it runs out of counter.
+priv const LEDGE: bloodshot.V3 = bloodshot.V3 { x: 0.760, y: 0.0125, z: 0.010 }
+/// The hollow in the towel where it comes down.
+priv const NEST: bloodshot.V3 = bloodshot.V3 { x: -0.460, y: 0.0620, z: -0.130 }
+
+/// Screen seconds since the bang.
+priv fn since_bang(m: Moment) -> f32 {
+    match m.take {
+        .Flight => m.t + shot_start(.Flight) - shot_start(.Ignite)
+        .Fall => m.t + shot_start(.Fall) - shot_start(.Ignite)
+        .Landing => m.t + shot_start(.Landing) - shot_start(.Ignite)
+        _ => m.t
+    }
+}
+
+/// The egg on its way: a true parabola, seen in slow motion, bowed towards the camera by `bow` so it comes out through the face of the fire.
+priv fn flying(s: f32, bow: f32) -> bloodshot.Transform3D {
+    let q = std.f32.max(s - KICK, 0.0) / (AIRBORNE * SLOW)
+    let from = LEDGE.add(v(0.0, EGG_HALF, 0.0))
+    let p = leap(from, NEST, 0.575, q).add(v(0.0, 0.0, bow * q * (1.0 - q)))
+    let whirl = spin(v(0.34, 0.20, 1.0).unit(), 9.4 * std.f32.min(q, 1.1) + 0.35 * std.f32.min(q * 8.0, 1.0))
+    placed(p, whirl)
+}
+
+priv const BOW: f32 = 1.65
+
+/// What flies along with the egg through its big shot, kept in the frame: two shells, the whisk and the recipe.
+priv fn escort(i: u32, t: f32) -> Option<bloodshot.Transform3D> {
+    let q = view_of_take(.Flight, t)
+    let f = q.aim.sub(q.eye).unit()
+    let right = f.cross(v(0.0, 1.0, 0.0)).unit()
+    let up = right.cross(f)
+    let x = t / 2.92
+    let (deep, side, rise, turn) = match i {
+        5u32 => (0.140f32, mix(0.330, -0.270, x), mix(-0.015, 0.080, x), spin(f.add(up.mul(0.35)).unit(), 2.9 - 3.3 * x).compose(spin(v(0.0, 1.0, 0.0), 0.6 + 2.4 * x)).compose(bloodshot.Transform3D.at(v(0.0, -0.125, 0.0))))
+        7u32 => (0.200f32, mix(-0.260, -0.130, x), mix(0.130, -0.020, x), spin(v(1.0, 0.45, 0.30).unit(), 0.5 + 3.6 * x).compose(bloodshot.Transform3D.at(v(0.0, -0.042, 0.0))))
+        0u32 => (0.030f32, mix(0.105, 0.215, x), mix(-0.085, 0.035, x), spin(v(0.6, 0.8, 0.3).unit(), 2.0 + 4.2 * x))
+        3u32 => (-0.075f32, mix(-0.165, -0.050, x), mix(-0.030, -0.092, x), spin(v(0.2, -0.5, 0.9).unit(), 0.4 + 3.1 * x))
+        _ => return .None
+    }
+    let e = flying(since_bang(Moment { take: .Flight, t }), BOW).origin
+    let at = e.add(f.mul(deep)).add(right.mul(side)).add(up.mul(rise))
+    .Some(placed(at.add(turn.origin), turn))
+}
+
+/// How far the avalanche has come in the shot where it swallows breakfast.
+priv fn wave_x(t: f32) -> f32 { -0.080 + WAVE * t }
+priv const WAVE: f32 = 0.163
+
+/// Where loose thing `i` is. `rest` is where it lay at the start of the morning.
+priv fn adrift(i: u32, rest: bloodshot.Transform3D, m: Moment) -> bloodshot.Transform3D {
+    if m.take is .Flight { if escort(i, m.t) is .Some(at) { return at } }
+    let flat = bloodshot.Transform3D { origin: v(0.0, 0.0, 0.0), ..rest }
+    let axis = v(0.35 * jolt(i, 1u32), 0.35 * jolt(i, 2u32), -1.0).unit()
+    match m.take {
+        .Wake => {
+            // The nose of the wave picks it up and rolls it along.
+            let hit = (rest.origin.x - 0.018 - wave_x(0.0)) / WAVE - 0.08 * dice(i, 3u32)
+            let q = m.t - hit
+            if q <= 0.0 { return rest }
+            let hop = 0.016 + 0.020 * dice(i, 4u32)
+            placed(rest.origin.add(v(WAVE * (0.62 + 0.42 * dice(i, 8u32)) * q + 0.016 * (1.0 - std.f32.exp(-q / 0.08)), hop * std.f32.abs(std.f32.sin(q * (6.5 + 3.0 * dice(i, 5u32)))) + 0.055 * dice(i, 9u32) * soft(0.0, 0.8, q), 0.06 * jolt(i, 6u32) * q)), spin(axis, 9.0 * q).compose(flat))
+        }
+        .Skid | .Halt | .Tremble | .Spark | .Hush => placed(hung(i).add(v(-0.24 * std.f32.max(1.0 - halted(m) * 1.0, 0.0), 0.0, 0.0)), spin(axis, 1.7 * i.to_f32() + 1.6 * halted(m) + 0.03 * m.t).compose(flat))
+        .Ignite | .Flight | .Fall | .Landing => {
+            let from = hung(i)
+            let q = std.f32.max(since_bang(m) - 0.34 - 1.6 * std.f32.max(0.70 - from.x, 0.0), 0.0) / SLOW
+            let go = v(-1.15 - 1.55 * dice(i, 11u32), 2.15 + 1.35 * dice(i, 12u32), 0.10 + 0.85 * jolt(i, 13u32))
+            let p = from.add(go.mul(q)).add(v(0.0, -4.905 * q * q, 0.0))
+            placed(p, spin(axis, 1.7 * i.to_f32() + 1.6 + (14.0 + 22.0 * dice(i, 14u32)) * q).compose(flat))
+        }
+        _ => rest
+    }
+}
+
+/// Where a loose thing hangs in the front of the stopped avalanche.
+priv fn hung(i: u32) -> bloodshot.V3 {
+    let spots = [v(0.592, 0.078, 0.030), v(0.612, 0.034, 0.082), v(0.566, 0.128, -0.022), v(0.600, 0.158, 0.028), v(0.572, 0.052, 0.120), v(0.520, 0.190, 0.040), v(0.480, 0.110, 0.130), v(0.540, 0.230, -0.050)]
+    spots[(i % 8u32).to_u64()]
+}
+
+/// How far the skid has come to a stop, 0 to 1.
+priv fn halted(m: Moment) -> f32 { if m.take is .Skid { let x = std.f32.min(m.t / 1.70, 1.0); 1.0 - (1.0 - x) * (1.0 - x) } else { 1.0 } }

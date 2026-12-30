@@ -1,0 +1,614 @@
+diff --git a/src/host/tests/pathtrace_air_box_tests.blood b/src/host/tests/pathtrace_air_box_tests.blood
+index b362064..5bafbd7 100644
+--- a/src/host/tests/pathtrace_air_box_tests.blood
++++ b/src/host/tests/pathtrace_air_box_tests.blood
+@@ -31,3 +31,44 @@ test "bloodshot.gpu: bounded extinction integrates the visible chord and only th
+         assert std.f32.abs(soft-0.594604)<0.003
+     }
+ }
++
++/// Mean haze per column where a black card, far inside the focus, covers the left half of an empty sky.
++/// The haze ends ten metres away: at its own far plane, or where the box that holds it ends.
++priv fn hazy_card(card: bool,boxed: bool) -> Vec<f32> needs { Host } fails { Error } {
++    let g=Geometry3D {}
++    let panel=g.add(Mesh3D.panel())
++    let s=Scene3D {}
++    let cam=Camera3D { eye:v3(0.0,0.0,0.0),target:v3(0.0,0.0,-10.0),fov_y_deg:10.0,focus_distance:10.0,lens_radius:0.05 }
++    s.begin(cam,Trace3D { sample_key:.Some(5u64),spp:64u32,bounces:1u32,air:Air3D {
++        bounds:if boxed { .Some(AirBox3D { center:v3(0.0,0.0,-5.0),half_size:v3(50.0,50.0,5.0) }) } else { .None }
++        sigma_s:0.01,distance:if boxed { 1000.0 } else { 10.0 },steps:32u32,bilateral:false
++    } })
++    if card {
++        s.instance(panel,Transform3D.at(v3(-1.0,0.0,-1.0)).scaled(2.0,2.0,1.0),Material3D { albedo:v3(0.0,0.0,0.0),base_ior:1.0 })
++    }
++    s.directional(panel,v3(0.0,-1.0,0.0),0.5,v3(10.0,10.0,10.0))
++    let frame=trace_size(g,s,64u32,32u32)?
++    let columns: Vec<f32> = []
++    for x in 0..64 {
++        let sum=0.0f32
++        for y in 0..32 { sum+=frame[4*(64*y+x)] }
++        columns.push(sum/32.0)
++    }
++    columns
++}
++
++test "bloodshot.gpu: a blurred edge over the sky holds the mean air in front of it" {
++    provide { Host } {
++        for boxed in [false,true] {
++            let clear=hazy_card(false,boxed)?
++            let edge=hazy_card(true,boxed)?
++            // The card stands a tenth of the way into the air, the sky at its end.
++            assert edge[2]<0.2*clear[2]
++            assert std.f32.abs(edge[61]-clear[61])<0.02*clear[61]
++            let middle=0.5*(edge[31]+edge[32])/clear[32]
++            assert middle>0.35 && middle<0.75
++            // No column jumps to the haze of the open sky because one sample missed the card.
++            for i in 0..63 { assert edge[i+1]-edge[i]<0.20*clear[32] }
++        }
++    }
++}
+diff --git a/src/mac/pathtrace_bands.h b/src/mac/pathtrace_bands.h
+index 8abc075..98be7f1 100644
+--- a/src/mac/pathtrace_bands.h
++++ b/src/mac/pathtrace_bands.h
+@@ -147,7 +147,7 @@ static bool ensure_band_scratch(BsTrace *frame, const BsBandPlan *plan, unsigned
+     const uint32_t gw = needGuides ? sw : 1u, gh = needGuides ? sh : 1u;
+ 
+     detail_release();
+-    fog = nil; fogTmp = nil; focused = nil;
++    fog = nil; fogTmp = nil; settled = nil; focused = nil;
+     reservoirs = nil; diGuide = nil;
+     if (!hasFront) glints = nil;
+     if (!hasSpecAlb) features.specularAlbedo = nil;
+@@ -194,7 +194,7 @@ static bool ensure_band_scratch(BsTrace *frame, const BsBandPlan *plan, unsigned
+ 
+ static bool ensure_full_scratch(BsTrace *frame, BsSharedTex *plate, uint32_t w, uint32_t h,
+                                 unsigned passes, bool temporal, bool merge, bool oidn, bool di,
+-                                bool air, bool bilateral, bool photons, bool reveal,
++                                bool air, bool bilateral, bool clouds, bool photons, bool reveal,
+                                 uint32_t aovMask, char *err, size_t cap) {
+     release_band_halo();
+     const float *c = frame->camera;
+@@ -214,6 +214,7 @@ static bool ensure_full_scratch(BsTrace *frame, BsSharedTex *plate, uint32_t w,
+     if (passes <= 1) glossy[1] = nil;
+     if (!air) fog = nil;
+     if (!bilateral) fogTmp = nil;
++    if (!clouds) settled = nil;
+     if (!((air || oidn) && photons)) focused = nil;
+     if (!sobol || !ensure_tex(&guide, gw, gh) || !ensure_tex(&albedo, gw, gh) ||
+         ((passes || post) && !ensure_tex(&radiance[0], w, h)) ||
+@@ -222,6 +223,7 @@ static bool ensure_full_scratch(BsTrace *frame, BsSharedTex *plate, uint32_t w,
+         (passes && frame->studioMIS && !ensure_tex(&features.specularAlbedo, w, h)) ||
+         (passes && !ensure_tex(&glossy[0], w, h)) || (passes > 1 && !ensure_tex(&glossy[1], w, h)) ||
+         (air && !ensure_tex(&fog, aw, ah)) || (bilateral && !ensure_tex(&fogTmp, aw, ah)) ||
++        (clouds && !ensure_tex(&settled, w, h)) ||
+         ((air || oidn) && photons && !ensure_tex(&focused, w, h)) ||
+         !bs_shared_tex_ensure(plate, MTLPixelFormatRGBA16Float, w, h,
+                               MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead))
+diff --git a/src/mac/pathtrace_exec_mac.m b/src/mac/pathtrace_exec_mac.m
+index f2efc26..53928fb 100644
+--- a/src/mac/pathtrace_exec_mac.m
++++ b/src/mac/pathtrace_exec_mac.m
+@@ -26,11 +26,11 @@
+ static NSUInteger cachedTlasCount;
+ static BsFeatures features;
+ static id<MTLTexture> radiance[2], glossy[2], guide, albedo, fog;
+-static id<MTLTexture> reservoirs, diGuide, fogTmp, focused, glints;
++static id<MTLTexture> reservoirs, diGuide, fogTmp, focused, glints, settled;
+ static id<MTLBuffer> probes[2];
+ static id<MTLComputePipelineState> probePSO[BsTraversalCount];
+ static id<MTLComputePipelineState> march[BsTraversalCount], seedDI[BsTraversalCount],
+-    filter, soften, composite;
++    filter, soften, settle, composite;
+ enum { EmptyPrefixBytes = 256 };
+ static id<MTLBuffer> viewerSums, viewerIdBuf, emptyPrefix;
+ static id<MTLDevice> viewerIdsDev;
+@@ -358,6 +358,10 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
+     if (passes && !merge && !oidn && !filter) return false;
+     if (bilateral && !soften) soften = bs_metal_compile_pipeline(bs_trace_resolve(),@"soften_air",err,cap);
+     if (bilateral && !soften) return false;
++    // Only a path traced without the spatial or temporal filter marks its clouds in the guide.
++    const bool clouds = air && !passes && !temporal && frame->mediums.count > 0;
++    if (clouds && !settle) settle = bs_metal_compile_pipeline(bs_trace_resolve(),@"settle_clouds",err,cap);
++    if (clouds && !settle) return false;
+     if (air && !composite) composite = bs_metal_compile_pipeline(bs_trace_resolve(), @"composite_air", err, cap);
+     if (air && !composite) return false;
+     if (!sobol) sobol = bs_trace_sobol();
+@@ -411,7 +415,7 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
+     if (bandPlan.compact) {
+         if (!ensure_band_scratch(frame, &bandPlan, passes, output, err, cap)) return false;
+     } else if (!ensure_full_scratch(frame, plate, w, h, passes, temporal, merge != NULL, oidn, di,
+-                                    air, bilateral, photons, reveal, aov.mask, err, cap)) {
++                                    air, bilateral, clouds, photons, reveal, aov.mask, err, cap)) {
+         return false;
+     }
+     if (frame->matExt.maxMediumId > frame->mediums.count)
+@@ -560,6 +564,15 @@ bool bs_trace_render_exposure(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedT
+         const uint32_t vx1 = MIN(aw, (roi.x + roi.w + 1u) / 2u), vy1 = MIN(ah, (roi.y + roi.h + 1u) / 2u);
+         const BsTraceRegion volRoi = cropped ? (BsTraceRegion){ vx0, vy0, MAX(1u, vx1 - vx0), MAX(1u, vy1 - vy0) }
+             : (BsTraceRegion){ 0u, 0u, aw, ah };
++        if (clouds) for (int i=0;i<2;++i) {
++            if (!(ce = bs_metal_compute(cb,"Scene3D cloud depth",err,cap))) return false;
++            simd_int2 axis = {1-i,i};
++            [ce setComputePipelineState:settle];
++            [ce setBytes:&axis length:sizeof(axis) atIndex:0];
++            [ce setTexture:i ? settled : guide atIndex:0];
++            [ce setTexture:i ? guide : settled atIndex:1];
++            if (!bs_metal_dispatch(ce,w,h)) return false;
++        }
+         if (!(cb = trace_strips(cb,tree,frame,fog,nil,true,volRoi,err,cap))) return false;
+         if (bilateral) for (int i=0;i<2;++i) {
+             if (!(ce = bs_metal_compute(cb,"Scene3D bilateral air",err,cap))) return false;
+diff --git a/src/mac/pathtrace_strips.h b/src/mac/pathtrace_strips.h
+index e530a71..0501563 100644
+--- a/src/mac/pathtrace_strips.h
++++ b/src/mac/pathtrace_strips.h
+@@ -15,7 +15,7 @@ typedef struct {
+     uint32_t tileW, tileH, waveStart, waveEnd;
+     uint32_t inQ, outQ, inOff, outOff;
+     uint32_t outFlags, pad0;
+-    float exposure, fireflyLimit, adaptiveError, pad1, pad2, pad3;
++    float exposure, fireflyLimit, adaptiveError, skyScale, pad1, pad2;
+ } BsAdaptParams;
+ static_assert(sizeof(BsAdaptParams) == 64);
+ 
+@@ -509,7 +509,8 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
+             const bool needFilter = c[BS_CAM_DENOISE_PASSES] > 0;
+             const bool needGlint = needFilter && (c[BS_CAM_SPLIT_GLASS] > 0 || c[BS_CAM_GPU_SUN_INDEX] > 0);
+             const bool needAov = needFilter || ((frame->aovMask & BsAovDefault) != 0);
+-            const bool needGeo = needAov || c[BS_CAM_PHOTONS] > 0 || c[BS_CAM_AIR_SIGMA_S] > 0 || c[BS_CAM_AIR_SIGMA_A] > 0;
++            const bool hasAir = c[BS_CAM_AIR_SIGMA_S] > 0 || c[BS_CAM_AIR_SIGMA_A] > 0;
++            const bool needGeo = needAov || c[BS_CAM_PHOTONS] > 0 || hasAir;
+             const uint32_t baseFlags = (needFilter ? 1u : 0u) | (needGlint ? 2u : 0u) | (needAov ? 4u : 0u) |
+                                        (needGeo ? 8u : 0u) | (c[BS_CAM_FIREFLY_LIMIT] > 0 ? 16u : 0u) |
+                                        (waveEnd[0] >= 16u ? 32u : 0u);
+@@ -536,6 +537,7 @@ static id<MTLCommandBuffer> trace_strips_at(id<MTLCommandBuffer> cb, Accel tree,
+                     .exposure = c[BS_CAM_EXPOSURE],
+                     .fireflyLimit = c[BS_CAM_FIREFLY_LIMIT],
+                     .adaptiveError = c[BS_CAM_ADAPTIVE_ERROR],
++                    .skyScale = hasAir ? MAX(1.f, 60000.f / c[BS_CAM_AIR_DISTANCE]) : 1.f,
+                 };
+                 if (!isFirst && splitWaves) {
+                     [ce endEncoding];
+diff --git a/src/mac/shaders/pathtrace_adapt_shared.metal.inc b/src/mac/shaders/pathtrace_adapt_shared.metal.inc
+index 97e94a0..4822cbc 100644
+--- a/src/mac/shaders/pathtrace_adapt_shared.metal.inc
++++ b/src/mac/shaders/pathtrace_adapt_shared.metal.inc
+@@ -13,7 +13,7 @@ struct AdaptParams {
+     uint tileW, tileH, waveStart, waveEnd;
+     uint inQ, outQ, inOff, outOff;
+     uint outFlags, pad0;
+-    float exposure, fireflyLimit, adaptiveError, pad1, pad2, pad3;
++    float exposure, fireflyLimit, adaptiveError, skyScale, pad1, pad2;
+ };
+ static_assert(sizeof(AdaptParams) == 64, "AdaptParams ABI");
+ 
+diff --git a/src/mac/shaders/pathtrace_adapt_step.metal.inc b/src/mac/shaders/pathtrace_adapt_step.metal.inc
+index d4e9ef5..f511a50 100644
+--- a/src/mac/shaders/pathtrace_adapt_step.metal.inc
++++ b/src/mac/shaders/pathtrace_adapt_step.metal.inc
+@@ -92,6 +92,7 @@ kernel void adapt_step(texture2d<half, access::write> dst [[texture(0)]],
+     float guidesN = float(max(1u, count - paneImages));
+     normal /= guidesN;
+     base /= guidesN;
++    if (first == ~0u && !mixed) normal.w *= ap.skyScale;
+     bool mirrorSky = paneImages > 0u && !mixed && first == ~0u;
+     if (mirrorSky) {
+         base = float4(1, 1, 1, -.5f);
+diff --git a/src/mac/shaders/pathtrace_kernel.metal.inc b/src/mac/shaders/pathtrace_kernel.metal.inc
+index 5207fae..ae5613d 100644
+--- a/src/mac/shaders/pathtrace_kernel.metal.inc
++++ b/src/mac/shaders/pathtrace_kernel.metal.inc
+@@ -166,6 +166,12 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
+     uint other=~0u, outside=0, paneImages=0;
+     float2 size=float2(full.x,full.y);
+     EyeSample eyeSum={};
++    float airEnd=0;
++    if (cam.air.w>0) {
++        Lens pin=lens_at(cam,.5f);
++        airEnd=air_end(cam,pin.eye,normalize(film_axis(pin,float2(p)+.5f,size)));
++        if (adaptWave && airEnd>0) airEnd=cam.air.w;
++    }
+     LightGroups lgSum;
+     if (write_light_groups) lg_zero(lgSum);
+     float4 a=0, b=0, normal=0, base=0;
+@@ -374,7 +380,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
+             if (write_light_groups) lg_zero(laneLg);
+             PrimaryRay eyeRay={};
+ #if BS_SURFACE_ONLY
+-            FlatAcc flatAcc={a,b,normal,base,worst,second,third,brightest,runner,first,paneImages,mixed};
++            FlatAcc flatAcc={a,b,normal,base,worst,second,third,airEnd,brightest,runner,first,paneImages,mixed};
+             Light l=path(scene,order,vertices,indices,objects,cam,bank,r,net,sobol+3072u,tick,seed,s,lane,key,sky,2*lens.slope/size.y,
+                 !is_null_texture(backdrop),
+                          eye,g,eyeRay,mirror,probes,causticHash,time,p,env,cdf,samples,guides,localLight,traceExtra,
+@@ -471,7 +477,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
+             bool needAov=needFilter || write_aov;
+             bool needGeo=has_filter || has_photons || has_volumetrics || write_aov;
+             float4 surface=float4(g.albedo,g.rough);
+-            float vz=clamp(g.depth*dot(dir,lens.fwd),0.f,65000.f);
++            float vz=guide_depth(airEnd,g.depth,dot(dir,lens.fwd));
+             bool inAux=adaptWave && ((visit & ((ap.outFlags & 32u) != 0u ? 8u : 4u)) == 0u);
+             #pragma unroll
+             for (ushort j=0;j<4;++j) {
+@@ -579,7 +585,7 @@ kernel void trace_paths(Tree tree [[buffer(0)]], TieTable order [[buffer(14)]],
+         if (has_corona) pathLight.glossy=finite3(pathLight.glossy);
+         float3 rgb=pathLight.diffuse+pathLight.glossy;
+         deposit(cam,pathLight,a,b,worst,second,third,brightest,runner);
+-        normal+=float4(g.normal,clamp(g.depth*dot(dir,lens.fwd),0.f,65000.f));
++        normal+=float4(g.normal,guide_depth(airEnd,g.depth,dot(dir,lens.fwd)));
+         base+=float4(g.albedo,g.rough);
+         if (studio_mis && spatial_filter(cam)) fresnel+=g.specular;
+         if (has_adaptive) {
+diff --git a/src/mac/shaders/pathtrace_kernel_output.metal.inc b/src/mac/shaders/pathtrace_kernel_output.metal.inc
+index 5e3d231..d587c8b 100644
+--- a/src/mac/shaders/pathtrace_kernel_output.metal.inc
++++ b/src/mac/shaders/pathtrace_kernel_output.metal.inc
+@@ -93,6 +93,7 @@
+             if (!shard) {
+                 float inv=1.f/float(max(1u,count));
+                 float4 ab=gb*inv;
++                if (gid==~0u && !gmix) gn.w*=sky_scale(airEnd);
+                 geometry.write(half4(float4(gn.xyz*inv,clamp(gn.w*inv,0.f,65000.f))),wp);
+                 // Undemodulated guide/AOV path: keep a deep 0.002 floor for dark albedo detail.
+                 albedo.write(half4(float4(clamp(ab.rgb,.002f,65000.f),clamp(ab.w,-1.f,65000.f))),wp);
+@@ -183,6 +184,7 @@
+     float guidesN=float(max(1u,count-paneImages));
+     normal/=guidesN;
+     base/=guidesN;
++    if (first==~0u && !mixed) normal.w*=sky_scale(airEnd);
+     bool mirrorSky=paneImages>0 && !mixed && first==~0u;
+     if (mirrorSky) {
+         base=float4(1,1,1,-.5f);
+diff --git a/src/mac/shaders/pathtrace_medium_tracking.metal.inc b/src/mac/shaders/pathtrace_medium_tracking.metal.inc
+index c4b15ee..7536f33 100644
+--- a/src/mac/shaders/pathtrace_medium_tracking.metal.inc
++++ b/src/mac/shaders/pathtrace_medium_tracking.metal.inc
+@@ -42,6 +42,36 @@ inline HeteroSample hetero_sample(device const MapBank &bank, device const Heter
+     return h;
+ }
+ 
++inline float hetero_scatter(device const MapBank &bank, device const HeteroMedium &m, float3 uvw) {
++    float4 v = float4(bank.volumes[m.meta.x].sample(kVol3dSampler, uvw));
++    return max(v.x, 0.f) * saturate(v.w);
++}
++// The way a cloud thins out at `world`, for the denoiser. Averaged over a pixel it shows the billows
++// long before their light has settled. It is zero where the cloud is even, and at an edge half as long
++// as the normal of a surface, so that a crumb in front of the cloud still stands out.
++__attribute__((noinline)) float3 hetero_guide_normal(device const MapBank &bank, device const HeteroMedium &m,
++                                                     device const Object &o, float time, float3 world) {
++    float3 lo, ld;
++    hetero_to_local_ray(o, time, world, float3(0, 0, 1), lo, ld);
++    auto v = bank.volumes[m.meta.x];
++    float3 extent = 2.f * max(m.half_sigma_s.xyz, float3(1e-6f));
++    float3 uvw = (lo - m.center_majorant.xyz) / extent + 0.5f;
++    float3 e = 1.5f / float3(v.get_width(), v.get_height(), v.get_depth());
++    float3 up, down;
++    for (uint k = 0u; k < 3u; ++k) {
++        float3 step = float3(0);
++        step[k] = e[k];
++        up[k] = hetero_scatter(bank, m, uvw + step);
++        down[k] = hetero_scatter(bank, m, uvw - step);
++    }
++    float3 fall = down - up;
++    float strength = length(fall) * 3.f / max(dot(up + down, float3(1.f)), 1e-6f);
++    float3x3 B = object_basis(o, time);
++    float3 n = B * (fall / (e * extent * max(float3(dot(B[0], B[0]), dot(B[1], B[1]), dot(B[2], B[2])), float3(1e-20f))));
++    float l2 = dot(n, n);
++    return l2 > 1e-20f ? n * (rsqrt(l2) * .5f * smoothstep(.02f, .15f, strength)) : float3(0);
++}
++
+ // The medium box maps the texture, but the actual solid can extend past it.
+ // Edge bricks extend to infinity, just like the sampler's clamp_to_edge.
+ // Work in brick coordinates per world metre; leave ld unnormalised.
+diff --git a/src/mac/shaders/pathtrace_msl_common.metal.inc b/src/mac/shaders/pathtrace_msl_common.metal.inc
+index 76c86b7..35285a6 100644
+--- a/src/mac/shaders/pathtrace_msl_common.metal.inc
++++ b/src/mac/shaders/pathtrace_msl_common.metal.inc
+@@ -67,6 +67,25 @@ float peak(float3 c) { return max(c.r,max(c.g,c.b)); }
+ float lum(float3 c) { return dot(c,float3(.2126f,.7152f,.0722f)); }
+ float sq(float x) { return x*x; }
+ float pow5(float x) { return sq(sq(x))*x; }
++constant float kSkyDepth = 60000.f;
++// Where the air along a ray from the eye ends: at its far plane, or where the ray leaves
++// the box that holds it. Zero without air.
++inline float air_end(constant Camera &c, float3 eye, float3 dir) {
++    if (!(c.air.x + c.air.y > 0 && c.air.w > 0)) return 0;
++    if (c.aerosol.w <= 0) return c.air.w;
++    float3 to = c.aerosol.xyz - eye, inv = 1.f / select(dir, float3(1e-12f), abs(dir) < 1e-12f);
++    float3 a = (to - c.extent.xyz) * inv, b = (to + c.extent.xyz) * inv, lo = min(a, b), hi = max(a, b);
++    float leave = min(hi.x, min(hi.y, hi.z));
++    return leave > max(0.f, max(lo.x, max(lo.y, lo.z))) ? min(leave, c.air.w) : c.air.w;
++}
++// View depth that one camera sample adds to the guide. Under air a sample that escapes
++// counts as the end of the air. Otherwise one miss at a blurred edge throws the pixel's
++// mean depth, and the air in front of it, to infinity.
++inline float guide_depth(float airEnd, float depth, float cosFwd) {
++    return clamp((airEnd > 0 && depth >= kSkyDepth ? min(airEnd, depth) : depth) * cosFwd, 0.f, 65000.f);
++}
++// Returns a pixel that saw nothing but sky to the sky's own depth.
++inline float sky_scale(float airEnd) { return airEnd > 0 ? max(1.f, kSkyDepth / airEnd) : 1.f; }
+ float mis(float p, float q) {
+     // Bit-level checks stay intact under MTLMathModeFast (unlike isfinite/NaN compares).
+     uint bp = as_type<uint>(p), bq = as_type<uint>(q);
+diff --git a/src/mac/shaders/pathtrace_msl_transport.metal.inc b/src/mac/shaders/pathtrace_msl_transport.metal.inc
+index fcd62c4..dd07335 100644
+--- a/src/mac/shaders/pathtrace_msl_transport.metal.inc
++++ b/src/mac/shaders/pathtrace_msl_transport.metal.inc
+@@ -253,7 +253,10 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
+                         reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
+                         width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
+                         guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
+-                    if (action!=0) break;
++                    if (action!=0) {
++                        if (primary && !surfDepth) cloud_guide(objects,bank,cam,*hm,bInst,time,r.origin,guide);
++                        break;
++                    }
+                 }
+                 curT=s1;
+             }
+@@ -299,6 +302,7 @@ __attribute__((noinline)) Light path(World scene,TieTable order,device const Ver
+                     reuse,preW,preWeight,r,mask,weight,diffuse_part,result,eye,eyeRay,fogOp,
+                     width,spread,minAlpha,last_gloss,last_pdf,last_dist,fireMirror,last_lt_pos,last_lt_n,
+                     guideChain,fogPath,receiver,caustic,heteroScatters,limit,lg);
++                if (action!=0 && primary && !surfDepth) cloud_guide(objects,bank,cam,*hm,uint(inside),time,r.origin,guide);
+                 if (action==1) { BS_PATH_CONTINUE; }
+                 if (action==2) break;
+             } else
+diff --git a/src/mac/shaders/pathtrace_msl_transport_volume.metal.inc b/src/mac/shaders/pathtrace_msl_transport_volume.metal.inc
+index ffdbc94..3f4fa3d 100644
+--- a/src/mac/shaders/pathtrace_msl_transport_volume.metal.inc
++++ b/src/mac/shaders/pathtrace_msl_transport_volume.metal.inc
+@@ -174,7 +174,7 @@ inline bool glass_nee_may_hit(device const Object *objects, uint lightCount, flo
+ #if BS_SURFACE_ONLY
+ struct FlatAcc {
+     float4 a, b, normal, base;
+-    float worst, second, third;
++    float worst, second, third, airEnd;
+     Light brightest, runner;
+     uint first, paneImages;
+     bool mixed;
+@@ -195,7 +195,7 @@ inline void flat_deposit(constant Camera &cam, Light value, thread const Guide &
+     }
+     if (needGeo) {
+         float gd=finite1(g.depth) ? g.depth : 60000.f;
+-        acc.normal+=float4(finite3(g.normal),clamp(gd*eyeCos,0.f,65000.f));
++        acc.normal+=float4(finite3(g.normal),guide_depth(acc.airEnd,gd,eyeCos));
+     }
+     if (needAov) {
+         float gr=finite1(g.rough) ? g.rough : -1.f;
+@@ -436,4 +436,14 @@ __attribute__((noinline)) int eval_hetero_segment(
+     }
+     return 1;
+ }
++
++// What the camera sees of a path that first stops inside a cloud. The cloud is the thing it hit, so the air
++// in front ends there, and the way the billow faces steadies the denoiser.
++inline void cloud_guide(device const Object *objects, device const MapBank &bank, constant Camera &cam,
++                        device const HeteroMedium &hm, uint inst, float time, float3 at, thread Guide &guide) {
++    if (spatial_filter(cam) || temporal_filter(cam)) return;
++    guide.normal = hetero_guide_normal(bank, hm, objects[inst], time, at);
++    guide.depth = distance(at, lens_at(cam, time).eye);
++    guide.instance = inst;
++}
+ #endif
+diff --git a/src/mac/shaders/pathtrace_resolve.metal.inc b/src/mac/shaders/pathtrace_resolve.metal.inc
+index d2b67b9..ed2c68a 100644
+--- a/src/mac/shaders/pathtrace_resolve.metal.inc
++++ b/src/mac/shaders/pathtrace_resolve.metal.inc
+@@ -355,6 +355,33 @@ kernel void composite_air(texture2d<half,access::read> src [[texture(0)]],
+     dst.write(half4(half3(lit),half(alpha)),p);
+ }
+ 
++// How much of a pixel is cloud. A solid turns a whole normal to the eye, and cloud_guide()
++// never more than half of one. Open sky holds no cloud.
++inline float cloud_share(float4 g) {
++    return air_fin1(g.w) && g.w>0.f && g.w<30000.f ? saturate((.93f-length(g.xyz))*7.f) : 0.f;
++}
++// Every sample stops elsewhere in a cloud, so the mean depth of its pixels is grainy and air
++// laid up to that depth would print the grain. Even it out over the cloud alone, one axis at a time.
++kernel void settle_clouds(texture2d<half,access::read> src [[texture(0)]],
++                          texture2d<half,access::write> dst [[texture(1)]],
++                          constant int2 &axis [[buffer(0)]],uint2 p [[thread_position_in_grid]]) {
++    if (p.x>=dst.get_width() || p.y>=dst.get_height()) return;
++    float4 g=float4(src.read(p));
++    float own=cloud_share(g);
++    if (own>0.f) {
++        int2 end=int2(src.get_width()-1,src.get_height()-1);
++        float sum=0, norm=0;
++        for (int i=-9;i<=9;++i) {
++            float4 s=float4(src.read(uint2(clamp(int2(p)+i*axis,int2(0),end))));
++            float w=exp2(-.04f*i*i)*cloud_share(s);
++            sum+=w*s.w;
++            norm+=w;
++        }
++        g.w=mix(g.w,sum/norm,own);
++    }
++    dst.write(half4(g),p);
++}
++
+ // Separable joint bilateral. Depth prevents a bright distant shaft leaking
+ // through a column. Use transmittance rather than noisy colour as the range
+ // guide so the brightest isolated light samples do not protect themselves.
+diff --git a/src/shading/materials/tex3d.blood b/src/shading/materials/tex3d.blood
+index db0c440..3fc025c 100644
+--- a/src/shading/materials/tex3d.blood
++++ b/src/shading/materials/tex3d.blood
+@@ -200,6 +200,26 @@ pub fn Geometry3D.volume(mut g: Geometry3D, v: Vol3D, fmt: VolFormat3D) -> VolId
+     VolId { index: id.index }
+ }
+ 
++/// Uploads voxels that are already packed in `fmt`, little-endian and x fastest, without a trip
++/// through `f32`. `size` is `(nx, ny, nz)`. Use it for volumes baked by an outside solver.
++pub fn Geometry3D.volume_bytes(mut g: Geometry3D, size: (u32, u32, u32), fmt: VolFormat3D, bytes: [u8]) -> VolId fails { Error } {
++    let (nx, ny, nz) = size
++    if nx == 0u32 || ny == 0u32 || nz == 0u32 || nx > VOL3D_MAX_DIM || ny > VOL3D_MAX_DIM || nz > VOL3D_MAX_DIM {
++        fail err(ErrorKind.Io, "invalid Scene3D volume dimensions (expected 1..=512 per axis)")
++    }
++    let voxels = nx.to_u64() * ny.to_u64() * nz.to_u64()
++    let is_f16 = fmt is .Rgba16Float
++    let words = if is_f16 { voxels * 2u64 } else { voxels }
++    if voxels > (if is_f16 { MAP_MAX_WIDE_TEXELS } else { MAP_MAX_TEXELS }) {
++        fail err(ErrorKind.Io, "Scene3D volume exceeds 256 MiB map-record budget")
++    }
++    if bytes.len() != words * 4u64 {
++        fail err(ErrorKind.Io, "Scene3D volume has ${bytes.len()} bytes, expected ${words * 4u64}")
++    }
++    let hdr1 = ny | (nz << VOL3D_DEPTH_SHIFT) | (if is_f16 { VOL3D_F16_BIT } else { 0u32 })
++    VolId { index: append_map_u32_le(mut g, nx | MAP_VOL3D_BIT, hdr1, bytes, words)?.index }
++}
++
+ /// Heterogeneous 3D medium attached to a dielectric/transmissive `Material3D.medium`.
+ /// Active when `volume.index > 0`. Sampled via unbiased, bounded Woodcock delta tracking
+ /// inside the mesh and ratio tracking for shadow transmittance. Use `ior > 1.0` for a
+@@ -339,6 +359,13 @@ test "bloodshot.tex3d: Vol3D bounds, get/set/fill, RGBA8/RGBA16F round-trip, and
+     assert g.maps[11] == (2u32 | (2u32 << 16u32) | VOL3D_F16_BIT)
+     assert g.maps.len() == (2u64 + 8u64) + (2u64 + 16u64)
+ 
++    // Packed bytes give the same record as the float path, and a wrong length is refused.
++    let packed = Geometry3D {}
++    let _ = packed.volume_bytes((2u32, 2u32, 2u32), .Rgba8Unorm, v.to_rgba8_bytes().view_of())?
++    let _ = packed.volume_bytes((2u32, 2u32, 2u32), .Rgba16Float, v.to_rgba16f_bytes().view_of())?
++    assert packed.maps == g.maps
++    assert (try { let _ = packed.volume_bytes((2u32, 2u32, 2u32), .Rgba16Float, v.to_rgba8_bytes().view_of())?; false } catch { Error { .. } => true })
++
+     // GLB map scanner walks past 3D volume records cleanly.
+     let recs = glbe_scan_maps(g.maps)?
+     assert recs.len() == 2u64 && recs[0].kind == GLBE_MAP_VOL3D && recs[1].kind == GLBE_MAP_VOL3D
+diff --git a/src/host/tests/pathtrace_medium_guide_tests.blood b/src/host/tests/pathtrace_medium_guide_tests.blood
+new file mode 100644
+index 0000000..51d11a8
+--- /dev/null
++++ b/src/host/tests/pathtrace_medium_guide_tests.blood
+@@ -0,0 +1,132 @@
++/// MetalRT regression tests for what a `Medium3D` cloud leaves in the guide: a normal for the denoiser and a depth for the air.
++namespace bloodshot
++
++/// A ball of dust in a clear box, seen head on. Air puts the box on the TLAS-hull path instead of the analytic one.
++priv fn medium_guide_shot(tick: u64, with_air: bool, passes: u32) needs { Host } fails { Error } {
++    let g = Geometry3D {}
++    let panel = g.add(Mesh3D.panel())
++    let cube = g.add(v3d_cube())
++    let n: u32 = 32
++    let ball = Vol3D.new(n, n, n)?
++    for k in 0..n {
++        for j in 0..n {
++            for i in 0..n {
++                let p = v3(i.to_f32() + 0.5, j.to_f32() + 0.5, k.to_f32() + 0.5).mul(2.0 / n.to_f32()).sub(v3(1.0, 1.0, 1.0))
++                ball.set(i, j, k, (std.f32.clamp((0.6 - p.length()) / 0.2, 0.0, 1.0), 0.0, 0.0, 1.0))
++            }
++        }
++    }
++    let dust = g.volume(ball, .Rgba16Float)?
++    let s = Scene3D {}
++    s.begin(Camera3D { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), focus_distance: 5.0, fov_y_deg: 22.0 }, Trace3D {
++        sample_key: .Some(tick), spp: 16u32, bounces: 2u32, denoise_passes: passes, firefly_limit: 0.0
++        environment: v3(0.5, 0.5, 0.5)
++        air: if with_air {
++            Air3D { bounds: .Some(AirBox3D { center: v3(0.0, 0.0, 0.0), half_size: v3(2.0, 2.0, 2.0), feather: 0.1 }), sigma_s: 0.0001, steps: 4u32 }
++        } else { Air3D {} }
++    })
++    s.instance(cube, Transform3D {}, Material3D {
++        ior: 1.0, transmission: 1.0
++        medium: Medium3D { volume: dust, majorant: 20.0, sigma_s_scale: 20.0, light_sampling: true }
++    })
++    s.directional(panel, v3(-0.6, -0.5, -0.62).unit(), 1.0, v3(4.0, 4.0, 4.0))
++    let _ = trace_size(g, s, 32u32, 32u32)?
++}
++
++priv fn medium_guide_at(img: DecodedExr, x: u64, y: u64) -> V3 {
++    let o = (y * 32u64 + x) * 4u64
++    v3(img.rgba[o], img.rgba[o + 1u64], img.rgba[o + 2u64])
++}
++
++test "bloodshot.gpu: a Medium3D cloud gives the denoiser its billows as half-length normals" {
++    if std.os.target_os() != 1u8 { return }
++    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
++        if (std.sys.Env.var("BLOODSHOT_MEDIUM_GUIDE_ROLE") ?? "") == "child" {
++            medium_guide_shot(0u64, false, 0u32)?
++            medium_guide_shot(1u64, true, 0u32)?
++            medium_guide_shot(2u64, false, 2u32)?
++            return
++        }
++        let dir = "target/medium_guide_aov"
++        let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false }
++        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
++        std.sys.Fs.make_dir_all("target") ?? ()
++        let exe = std.sys.Process.self_path()?
++        let cmd = std.sys.command("/usr/bin/env")
++        cmd.args = ["-u", "BLOODSHOT_DENOISE", "BLOODSHOT_MEDIUM_GUIDE_ROLE=child", "BLOODSHOT_AOV_DIR=$dir", "BLOODSHOT_AOV=normal,depth", exe.clone()]
++        let i = 0u64
++        loop {
++            match std.sys.Env.arg(i) {
++                .Some(a) => { cmd.args.push(a); i += 1u64 }
++                .None => break
++            }
++        }
++        let out = std.sys.Process.run_status(cmd)?
++        if !(out.status is std.sys.Exit.Code { code: 0u8 }) { fail err(ErrorKind.Host, "medium guide child failed: ${out.stderr}") }
++        for f in 0..2 {
++            let img = decode_exr_rgba("$dir/f${f}_normal.exr")?
++            // It faces us in the middle and falls off to every side; past its edge there is nothing.
++            let middle = medium_guide_at(img, 16u64, 16u64)
++            assert middle.z > 0.30 && std.f32.abs(middle.x) < 0.12 && std.f32.abs(middle.y) < 0.12
++            assert medium_guide_at(img, 9u64, 16u64).x < -0.12 && medium_guide_at(img, 22u64, 16u64).x > 0.12
++            assert medium_guide_at(img, 16u64, 9u64).y > 0.12 && medium_guide_at(img, 16u64, 22u64).y < -0.12
++            assert medium_guide_at(img, 1u64, 1u64).length() < 0.001
++            // The eye is 5 m away and stops in the near side of the ball, 0.6 m across. Around it lies open sky.
++            let depth = decode_exr_rgba("$dir/f${f}_depth.exr")?
++            assert depth.rgba[4u64 * (16u64 * 32u64 + 16u64)] > 4.40 && depth.rgba[4u64 * (16u64 * 32u64 + 16u64)] < 4.80
++            assert depth.rgba[4u64 * (32u64 + 1u64)] > 30000.0
++            // Never as long as the normal of a surface.
++            for y in 0u64..32u64 { for x in 0u64..32u64 { assert medium_guide_at(img, x, y).length() < 0.51 } }
++        }
++        // The built-in filter compares normals between neighbours, so it keeps the empty guide.
++        assert medium_guide_at(decode_exr_rgba("$dir/f2_normal.exr")?, 16u64, 16u64).length() < 0.001
++    }
++}
++
++/// Sunlit air behind a thin black curtain of dust: its mean light, and how far neighbours differ, as a share of that mean.
++priv fn air_behind_dust(density: f32) -> (f32, f32) needs { Host } fails { Error } {
++    let g = Geometry3D {}
++    let panel = g.add(Mesh3D.panel())
++    let cube = g.add(v3d_cube())
++    let cells: u32 = 8
++    let even = Vol3D.new(cells, cells, cells)?
++    for k in 0..cells { for j in 0..cells { for i in 0..cells { even.set(i, j, k, (1.0, 0.0, 0.0, 1.0)) } } }
++    let dust = g.volume(even, .Rgba16Float)?
++    let s = Scene3D {}
++    s.begin(Camera3D { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), focus_distance: 5.0, fov_y_deg: 10.0 }, Trace3D {
++        sample_key: .Some(3u64), spp: 16u32, bounces: 1u32
++        air: Air3D {
++            bounds: .Some(AirBox3D { center: v3(0.0, 0.0, -1.0), half_size: v3(4.0, 4.0, 2.0) })
++            sigma_s: 0.01, distance: 100.0, steps: 64u32
++        }
++    })
++    if density > 0.0 {
++        s.instance(cube, Transform3D.at(v3(0.0, 0.0, 1.5)).scaled(3.0, 3.0, 0.1), Material3D {
++            ior: 1.0, transmission: 1.0
++            medium: Medium3D { volume: dust, majorant: density, sigma_s_scale: density }
++        })
++    }
++    s.directional(panel, v3(0.0, -1.0, 0.0), 0.5, v3(10.0, 10.0, 10.0))
++    let n = 64u64
++    let img = trace_size(g, s, 64u32, 64u32)?
++    let sum = 0.0f32
++    let jumps = 0.0f32
++    for y in 0u64..n {
++        for x in 0u64..n {
++            let here = img[4u64 * (y * n + x)]
++            sum += here
++            if x > 0u64 { jumps += std.f32.abs(here - img[4u64 * (y * n + x - 1u64)]) }
++        }
++    }
++    (sum / 4096.0, jumps / sum)
++}
++
++test "bloodshot.gpu: air behind a thin cloud shines through it without grain" {
++    provide { Host } {
++        let (open, _) = air_behind_dust(0.0)?
++        let (light, grain) = air_behind_dust(3.5)?
++        // Half of the samples stop in the dust, 3.5 m from the eye, and half see all the air up to 8 m.
++        assert light > 0.35 * open && light < 0.65 * open
++        assert grain < 0.03
++    }
++}

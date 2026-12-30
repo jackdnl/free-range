@@ -1,0 +1,623 @@
+/// Everything on the counter that was modelled for this film: egg box, bowl of yolks, whisk, recipe card,
+/// flour bag, kitchen knife. Scanned props come from Poly Haven through `prop`.
+namespace bloodshot.free_range
+
+priv struct Prop { parts: Vec<bloodshot.GlbInstance3D> }
+
+priv fn prop(mut g: bloodshot.Geometry3D, id: str) -> Prop needs { std.sys.Fs } fails { bloodshot.Error } {
+    Prop { parts: bloodshot.load_gltf_file(mut g, "assets/free_range/models/$id/$id.gltf")? }
+}
+
+/// Flour that has settled on top of things, `d` from 0 to 1.
+priv fn dusted(d: f32) -> bloodshot.Weathering {
+    if d <= 0.0 { bloodshot.Weathering {} } else {
+        bloodshot.Weathering { top_amount: std.f32.min(d, 1.0), top_color: v(0.86, 0.84, 0.79), top_roughness: 0.97, top_threshold: mix(0.72, 0.10, d), scale: 38.0 }
+    }
+}
+
+priv fn place(mut s: bloodshot.Scene3D, p: Prop, at: bloodshot.Transform3D, dust: f32) {
+    for q in p.parts { s.instance(q.part.mesh, at.compose(q.world), bloodshot.Material3D { weather: dusted(dust), ..q.part.material.clone() }) }
+}
+
+priv fn moved(p: bloodshot.V3, yaw: f32, size: f32) -> bloodshot.Transform3D {
+    bloodshot.Transform3D.at(p).yaw(yaw).scaled(size, size, size)
+}
+
+/// A smooth sheet over u, v in 0..1. Its normals come from the surface itself.
+priv fn sheet(mut m: bloodshot.Mesh3D, nu: u32, nv: u32, flip: bool, at: (f32, f32) -> bloodshot.V3) {
+    let base = m.positions.len()
+    let e: f32 = 0.0008
+    for i in 0u32..=nu {
+        let u = i.to_f32() / nu.to_f32()
+        for j in 0u32..=nv {
+            let w = j.to_f32() / nv.to_f32()
+            let n = at(u + e, w).sub(at(u - e, w)).cross(at(u, w + e).sub(at(u, w - e))).unit()
+            m.vertex(at(u, w), if flip { n.mul(-1.0) } else { n }, u, w)
+        }
+    }
+    let row = nv.to_u64() + 1u64
+    for i in 0u64..nu.to_u64() {
+        for j in 0u64..nv.to_u64() {
+            let p = base + i * row + j
+            if flip {
+                m.triangle(p, p + 1u64, p + row)
+                m.triangle(p + 1u64, p + row + 1u64, p + row)
+            } else {
+                m.triangle(p, p + row, p + 1u64)
+                m.triangle(p + 1u64, p + row, p + row + 1u64)
+            }
+        }
+    }
+}
+
+// ---- moulded pulp ----
+
+priv const CELL: f32 = 0.0505
+priv const TRAY_TALL: f32 = 0.034
+
+/// Height of a moulded tray of `nx` by `nz` cups at `x`, `z` from its middle.
+priv fn tray_height(x: f32, z: f32, nx: f32, nz: f32) -> f32 {
+    let hx = nx * CELL * 0.5
+    let hz = nz * CELL * 0.5
+    let gx = (x + hx) / CELL
+    let gz = (z + hz) / CELL
+    let cx = std.f32.clamp(std.f32.floor(gx), 0.0, nx - 1.0)
+    let cz = std.f32.clamp(std.f32.floor(gz), 0.0, nz - 1.0)
+    let u = (gx - cx - 0.5) * CELL
+    let w = (gz - cz - 0.5) * CELL
+    let d = std.f32.pow(std.f32.pow(std.f32.abs(u), 2.6) + std.f32.pow(std.f32.abs(w), 2.6), 1.0 / 2.6)
+    let wall = TRAY_TALL * soft(0.0105, 0.0248, d) * (0.94 + 0.06 * std.f32.cos(8.0 * std.f32.atan2(w, u)))
+    // Posts rise where four cups meet.
+    let px = (gx - std.f32.round(gx)) * CELL
+    let pz = (gz - std.f32.round(gz)) * CELL
+    let rx = std.f32.round(gx)
+    let rz = std.f32.round(gz)
+    let inner = if rx > 0.5 && rx < nx - 0.5 && rz > 0.5 && rz < nz - 0.5 { 1.0f32 } else { 0.0 }
+    let post = 0.013 * (1.0 - soft(0.003, 0.0125, std.f32.sqrt(px * px + pz * pz))) * inner
+    // The skirt hangs along the rounded outline.
+    let ox = std.f32.abs(x) - hx + 0.0075
+    let oz = std.f32.abs(z) - hz + 0.0075
+    let out = if ox > 0.0 && oz > 0.0 { std.f32.sqrt(ox * ox + oz * oz) - 0.0075 } else { std.f32.max(ox, oz) - 0.0075 }
+    wall + post - 0.020 * soft(0.0045, 0.0085, out)
+}
+
+priv fn tray_mesh(nx: u32, nz: u32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let fx = nx.to_f32()
+    let fz = nz.to_f32()
+    let wide = fx * CELL + 0.017
+    let deep = fz * CELL + 0.017
+    for skin in 0u32..2u32 {
+        let drop = skin.to_f32() * 0.0017
+        sheet(mut m, nx * 44u32 + 14u32, nz * 44u32 + 14u32, skin == 0u32, { u, w =>
+            let x = (u - 0.5) * wide
+            let z = (w - 0.5) * deep
+            // Rounded corners: pull the outline in.
+            let ax = std.f32.abs(x) - wide * 0.5 + 0.016
+            let az = std.f32.abs(z) - deep * 0.5 + 0.016
+            let k = if ax > 0.0 && az > 0.0 { 0.016 * std.f32.max(ax, az) / 0.016 / std.f32.sqrt(ax * ax + az * az) } else { 1.0 }
+            let qx = if ax > 0.0 && az > 0.0 { side_of(x) * (wide * 0.5 - 0.016 + ax * k) } else { x }
+            let qz = if ax > 0.0 && az > 0.0 { side_of(z) * (deep * 0.5 - 0.016 + az * k) } else { z }
+            v(qx, 0.0022 - drop + tray_height(qx, qz, fx, fz), qz)
+        })
+    }
+    m
+}
+
+/// The lid of the box: a shallow dish with ribs, lying open side down with its hinge along z = 0.
+priv fn lid_shell() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let wide = 3.0 * CELL + 0.017
+    let deep = 2.0 * CELL + 0.017
+    for skin in 0u32..2u32 {
+        let drop = skin.to_f32() * 0.0017
+        sheet(mut m, 180u32, 130u32, skin == 0u32, { u, w =>
+            let x = (u - 0.5) * wide
+            let z = (w - 0.5) * deep
+            let ax = std.f32.max(std.f32.abs(x) - wide * 0.5 + 0.022, 0.0)
+            let az = std.f32.max(std.f32.abs(z) - deep * 0.5 + 0.022, 0.0)
+            let out = std.f32.sqrt(ax * ax + az * az)
+            let rib = 0.0012 * soft(0.55, 0.9, std.f32.cos(x * TAU / 0.017)) * soft(0.016, 0.006, out)
+            v(x * (1.0 - 0.02 * soft(0.0, 0.03, out)), 0.030 * (1.0 - std.f32.pow(std.f32.min(out / 0.0215, 1.0), 2.4)) + rib - drop, z + deep * 0.5)
+        })
+    }
+    m
+}
+
+@inline
+priv fn wrapped(h: [f32], size: u32, c: u32, r: u32) -> f32 { h[((r % size) * size + c % size).to_u64()] }
+
+/// Grey-brown recycled paper: matted fibres, flecks of old print, a felted surface. Mapped by position, one tile per 6 cm.
+priv fn pulp(mut g: bloodshot.Geometry3D, tone: bloodshot.V3) -> bloodshot.Material3D fails { bloodshot.Error } {
+    let size: u32 = 1024
+    let n = bloodshot.Noise { seed: 91u32 }
+    let colour = Vec.with_capacity<u8>((size * size * 4u32).to_u64())
+    let bump = Vec.with_capacity<u8>((size * size * 8u32).to_u64())
+    let height = Vec.with_capacity<f32>((size * size).to_u64())
+    for row in 0u32..size {
+        for col in 0u32..size {
+            let x = col.to_f32() / size.to_f32()
+            let y = row.to_f32() / size.to_f32()
+            height.push(pulp_height(n, x, y))
+        }
+    }
+    for row in 0u32..size {
+        for col in 0u32..size {
+            let x = col.to_f32() / size.to_f32()
+            let y = row.to_f32() / size.to_f32()
+            let h = wrapped(height.view_of(), size, col, row)
+            let dx = wrapped(height.view_of(), size, col + 1u32, row) - wrapped(height.view_of(), size, col + size - 1u32, row)
+            let dy = wrapped(height.view_of(), size, col, row + 1u32) - wrapped(height.view_of(), size, col, row + size - 1u32)
+            let t = v(-dx * 5.5, dy * 5.5, 1.0).unit()
+            push_wide(mut bump, t.x)
+            push_wide(mut bump, t.y)
+            push_wide(mut bump, t.z)
+            push_wide(mut bump, 1.0)
+            let fleck = 1.0 - soft(0.02, 0.075, n.worley3(ring(x, 7.0).x, ring(x, 7.0).y + ring(y, 7.0).x, ring(y, 7.0).y).f1.value)
+            let dark = tile_noise(n, x, y, 3.0, 40.0)
+            let c = tone.mul(0.80 + 0.30 * h + 0.06 * dark).lerp(v(0.05, 0.055, 0.07), fleck * 0.55)
+            colour.push(ink(c.x))
+            colour.push(ink(c.y))
+            colour.push(ink(c.z))
+            colour.push(255u8)
+        }
+    }
+    bloodshot.Material3D {
+        albedo: grey(1.0), roughness: 0.93, specular_weight: 0.35, diffuse_roughness: 0.7, triplanar_scale: 16.0
+        albedo_map: g.image(size, size, colour.view_of())?, normal_map: g.normal_image16(size, size, bump.view_of())?
+    }
+}
+
+/// A circle of radius `r` / TAU, for noise that repeats every whole step of `x`.
+@inline
+priv fn ring(x: f32, r: f32) -> bloodshot.V3 { v(std.f32.cos(x * TAU) * r / TAU, std.f32.sin(x * TAU) * r / TAU, 0.0) }
+
+priv fn tile_noise(n: bloodshot.Noise, x: f32, y: f32, scale: f32, shift: f32) -> f32 {
+    let a = ring(x, scale)
+    let b = ring(y, scale)
+    // Two crossed circles folded into three axes: repeats exactly in x and y.
+    0.5 * (n.simplex3(a.x + shift, a.y + b.x, b.y).value + n.simplex3(a.x - b.y + shift, a.y, b.x + 9.0).value)
+}
+
+priv fn pulp_height(n: bloodshot.Noise, x: f32, y: f32) -> f32 {
+    let warp = tile_noise(n, x, y, 9.0, 3.0) * 0.012
+    let fibre = 1.0 - std.f32.abs(tile_noise(n, x + warp, y - warp, 34.0, 11.0))
+    let fibre2 = 1.0 - std.f32.abs(tile_noise(n, x - warp, y + warp, 70.0, 23.0))
+    std.f32.clamp(0.42 * fibre * fibre + 0.30 * fibre2 * fibre2 + 0.22 * tile_noise(n, x, y, 14.0, 31.0) + 0.14, 0.0, 1.0)
+}
+
+// ---- the bowl ----
+
+priv fn bowl_mesh() -> bloodshot.Mesh3D {
+    let pts = [
+        bloodshot.profile3d(0.0, 0.0065), bloodshot.profile3d(0.026, 0.0068), bloodshot.profile3d(0.045, 0.0120), bloodshot.profile3d(0.062, 0.0240)
+        bloodshot.profile3d(0.0745, 0.0400), bloodshot.profile3d(0.0815, 0.0560), bloodshot.profile3d(0.0838, 0.0635), bloodshot.profile3d(0.0858, 0.0652)
+        bloodshot.profile3d(0.0874, 0.0640), bloodshot.profile3d(0.0868, 0.0590), bloodshot.profile3d(0.0790, 0.0380), bloodshot.profile3d(0.0660, 0.0195)
+        bloodshot.profile3d(0.0480, 0.0072), bloodshot.profile3d(0.0425, 0.0048), bloodshot.profile3d(0.0420, 0.0008), bloodshot.profile3d(0.0395, 0.0), bloodshot.profile3d(0.0370, 0.0010)
+        bloodshot.profile3d(0.0360, 0.0036), bloodshot.profile3d(0.0, 0.0040)
+    ]
+    let fine: Vec<bloodshot.Profile3D> = []
+    for i in 0u64..pts.len - 1u64 {
+        let a = pts[if i == 0u64 { 0u64 } else { i - 1u64 }]
+        let b = pts[i]
+        let c = pts[i + 1u64]
+        let d = pts[std.num.min<u64>(i + 2u64, pts.len - 1u64)]
+        for k in 0u32..8u32 {
+            let t = k.to_f32() / 8.0
+            fine.push(bloodshot.profile3d(std.f32.max(knot(a.radius, b.radius, c.radius, d.radius, t), 0.0), knot(a.height, b.height, c.height, d.height, t)))
+        }
+    }
+    fine.push(pts[pts.len - 1u64])
+    bloodshot.Mesh3D.lathe(fine.view_of(), 160)
+}
+
+/// Catmull-Rom between `b` and `c`.
+@inline
+priv fn knot(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+priv const YOLKS: [bloodshot.V3; 3] = [
+    bloodshot.V3 { x: -0.0215, y: 0.0205, z: 0.0130 }, bloodshot.V3 { x: 0.0225, y: 0.0208, z: 0.0085 }, bloodshot.V3 { x: -0.0010, y: 0.0203, z: -0.0235 }
+]
+
+/// Height of the inside of the bowl, `r` from its middle.
+priv fn bowl_floor(r: f32) -> f32 {
+    let pts = [(0.0f32, 0.0065f32), (0.026, 0.0068), (0.045, 0.0120), (0.062, 0.0240), (0.0745, 0.0400), (0.0815, 0.0560), (0.0838, 0.0635)]
+    let last = pts[0]
+    for i in 0u64..5u64 {
+        let a = pts[if i == 0u64 { 0u64 } else { i - 1u64 }]
+        let b = pts[i]
+        let c = pts[i + 1u64]
+        let d = pts[i + 2u64]
+        for k in 1u32..=8u32 {
+            let t = k.to_f32() / 8.0
+            let p = (knot(a.0, b.0, c.0, d.0, t), knot(a.1, b.1, c.1, d.1, t))
+            if r <= p.0 { return mix(last.1, p.1, (r - last.0) / (p.0 - last.0)) }
+            last = p
+        }
+    }
+    last.1
+}
+
+/// How high the egg white stands in the bowl, and how far it creeps up the wall.
+priv const WHITE_TALL: f32 = 0.0205
+priv const WHITE_CREEP: f32 = 0.0015
+priv const WHITE_WIDE: f32 = 0.05955
+
+/// How high a yolk stands above its own middle, `far` from its axis: the top half of `yolk_mesh`.
+priv fn yolk_top(far: f32) -> f32 {
+    let c = 0.5f32
+    for _ in 0u32..5u32 {
+        let s = std.f32.min(std.f32.pow(far / (0.0182 * (1.0 - 0.055 * c)), 1.0 / 0.90), 1.0)
+        c = std.f32.sqrt(1.0 - s * s)
+    }
+    0.0108 * std.f32.pow(c, 0.92)
+}
+
+/// Raw egg white over `x`, `z`: a thin level pool, round every yolk a thicker cushion with an edge of its own, and a film that runs over the yolk itself.
+priv fn white_top(n: bloodshot.Noise, x: f32, z: f32) -> f32 {
+    let thick = 0.0f32
+    for i in 0u64..3u64 {
+        let qx = x - YOLKS[i].x
+        let qz = z - YOLKS[i].z
+        let far = std.f32.sqrt(qx * qx + qz * qz)
+        let ux = qx / (far + 0.00001)
+        let uz = qz / (far + 0.00001)
+        let own = i.to_f32() * 5.0
+        let rim = 0.0310 + 0.0034 * n.simplex3(ux * 1.3, uz * 1.3, own).value + 0.0012 * n.simplex3(ux * 4.0, uz * 4.0, own + 2.0).value
+        // It rises from a soft foot, like anything thick on something thin.
+        let tall = 0.0044 * std.f32.pow(1.0 - std.f32.exp(-std.f32.max(rim - far, 0.0) / 0.0024), 1.5)
+        thick += std.f32.pow(tall * 1000.0, 4.0)
+    }
+    let r = std.f32.sqrt(x * x + z * z)
+    let creep = WHITE_CREEP * std.f32.exp((r - WHITE_WIDE) / 0.0011)
+    let top = WHITE_TALL + 0.001 * std.f32.pow(thick + 0.0000001, 0.25) + 0.00010 * n.simplex3(x * 60.0, z * 60.0, 3.0).value + creep
+    for q in YOLKS {
+        let far = std.f32.sqrt((x - q.x) * (x - q.x) + (z - q.z) * (z - q.z))
+        if far > 0.030 { continue }
+        // It leaves the yolk where that gets steep and hangs from there in a soft slope.
+        let film = q.y + yolk_top(std.f32.min(far, 0.0130)) - 0.62 * std.f32.max(far - 0.0130, 0.0) + 0.0003
+        let near = std.f32.max(1.0 - std.f32.abs(top - film) / 0.0032, 0.0)
+        top = std.f32.max(top, film) + near * near * 0.0008
+    }
+    top
+}
+
+/// The pool as a closed body: its open surface, and an underside just inside the glaze of the bowl.
+priv fn white_mesh() -> bloodshot.Mesh3D {
+    let n = bloodshot.Noise { seed: 61u32 }
+    let m = bloodshot.Mesh3D {}
+    let around: u32 = 600
+    let rings: u32 = 280
+    let e: f32 = 0.0001
+    for side in 0u32..2u32 {
+        let base = m.positions.len()
+        for i in 0u32..=around {
+            let a = TAU * (i % around).to_f32() / around.to_f32()
+            let c = std.f32.cos(a)
+            let s = std.f32.sin(a)
+            for j in 0u32..=rings {
+                let q = 1.0 - j.to_f32() / rings.to_f32()
+                let r = WHITE_WIDE * (1.0 - q * std.f32.sqrt(q))
+                let x = r * c
+                let z = r * s
+                if side == 0u32 {
+                    let nx = (white_top(n, x + e, z) - white_top(n, x - e, z)) / (2.0 * e)
+                    let nz = (white_top(n, x, z + e) - white_top(n, x, z - e)) / (2.0 * e)
+                    m.vertex(v(x, white_top(n, x, z), z), v(-nx, 1.0, -nz).unit(), 0.5, 0.5)
+                } else {
+                    let steep = (bowl_floor(r + e) - bowl_floor(std.f32.max(r - e, 0.0))) / (2.0 * e)
+                    m.vertex(v(x, bowl_floor(r) - 0.0003, z), v(steep * c, -1.0, steep * s).unit(), 0.5, 0.5)
+                }
+            }
+        }
+        let row = rings.to_u64() + 1u64
+        for i in 0u64..around.to_u64() {
+            for j in 0u64..rings.to_u64() {
+                let p = base + i * row + j
+                let q = p + row
+                if side == 0u32 {
+                    m.triangle(p, q, p + 1u64)
+                    m.triangle(p + 1u64, q, q + 1u64)
+                } else {
+                    m.triangle(p, p + 1u64, q)
+                    m.triangle(p + 1u64, q + 1u64, q)
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Bubble `i` on the egg white, where the whisk went through it and along the wall: its middle and its radius.
+priv fn bubble(n: bloodshot.Noise, i: u32) -> (bloodshot.V3, f32) {
+    let big = dice(81u32, i)
+    let r = 0.00026 + 0.00125 * big * big * big
+    let nest = i % 5u32
+    let a = [5.55f32, 5.95, 0.35, 2.60, 4.30][nest.to_u64()] + 0.30 * jolt(82u32, i) * (0.4 + dice(83u32, i))
+    let far = WHITE_WIDE - 0.0009 - r - 0.0085 * std.f32.pow(dice(84u32, i), 3.0)
+    let x = far * std.f32.cos(a)
+    let z = far * std.f32.sin(a)
+    (v(x, white_top(n, x, z) + r * 0.10, z), r)
+}
+
+/// A yolk: a round bag that sags under its own weight.
+priv fn yolk_mesh() -> bloodshot.Mesh3D {
+    let pts: Vec<bloodshot.Profile3D> = []
+    for i in 0u32..=96u32 {
+        let a = std.f32.PI * i.to_f32() / 96.0
+        let c = -std.f32.cos(a)
+        let s = std.f32.max(std.f32.sin(a), 0.0)
+        pts.push(bloodshot.profile3d(0.0182 * std.f32.pow(s, 0.90) * (1.0 - 0.055 * c), if c > 0.0 { 0.0108 * std.f32.pow(std.f32.min(c, 1.0), 0.92) } else { 0.0085 * c }))
+    }
+    bloodshot.Mesh3D.lathe(pts.view_of(), 160)
+}
+
+// ---- whisk ----
+
+priv fn whisk_wires() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for k in 0u32..6u32 {
+        let f = std.f32.PI * k.to_f32() / 6.0
+        let knots: Vec<bloodshot.Sweep3D> = []
+        for i in 0u32..=36u32 {
+            let t = i.to_f32() / 36.0 * 2.0 - 1.0
+            let a = std.f32.abs(t)
+            let r = 0.029 * std.f32.sin(std.f32.PI * std.f32.pow(1.0 - a, 0.62)) * (1.0 - 0.06 * k.to_f32() * (1.0 - a)) + 0.0045 * a * a * a
+            let y = 0.128 * a * a * (1.6 - 0.6 * a) + 0.0016 * k.to_f32() * (1.0 - a)
+            let side = if t < 0.0 { -1.0f32 } else { 1.0 }
+            knots.push(bloodshot.section3d(v(std.f32.cos(f) * r * side, y, std.f32.sin(f) * r * side), 0.00085, 0.00085))
+        }
+        m.sweep(knots.view_of(), v(-std.f32.sin(f), 0.0, std.f32.cos(f)), 10, 3)
+    }
+    m
+}
+
+priv fn whisk_grip() -> bloodshot.Mesh3D {
+    let pts = [
+        bloodshot.profile3d(0.0, 0.112), bloodshot.profile3d(0.0052, 0.1125), bloodshot.profile3d(0.0064, 0.1160), bloodshot.profile3d(0.0068, 0.1500), bloodshot.profile3d(0.0085, 0.1850)
+        bloodshot.profile3d(0.0092, 0.2150), bloodshot.profile3d(0.0080, 0.2380), bloodshot.profile3d(0.0050, 0.2440), bloodshot.profile3d(0.0, 0.2455)
+    ]
+    bloodshot.Mesh3D.lathe(pts, 48)
+}
+
+// ---- the flour bag ----
+
+priv const BAG_WIDE: f32 = 0.112
+priv const BAG_DEEP: f32 = 0.070
+priv const BAG_TALL: f32 = 0.172
+
+/// Creases of handled kraft paper, in metres.
+priv fn crease(n: bloodshot.Noise, p: bloodshot.V3) -> f32 {
+    let q = p.mul(21.0)
+    let a = 1.0 - std.f32.abs(n.simplex3(q.x, q.y * 0.8, q.z).value)
+    let b = 1.0 - std.f32.abs(n.simplex3(q.x * 2.3 + 4.0, q.y * 2.0, q.z * 2.3).value)
+    let c = n.simplex3(q.x * 0.5, q.y * 0.5 + 8.0, q.z * 0.5).value
+    0.0011 * a * a * a + 0.00055 * b * b * b + 0.0010 * c
+}
+
+/// The bag stands on the origin with its printed face towards +Z. `u` runs once around, starting at the left edge of the front.
+priv fn bag_point(n: bloodshot.Noise, u: f32, h: f32) -> bloodshot.V3 {
+    let hx = BAG_WIDE * 0.5
+    let hz = BAG_DEEP * 0.5
+    let r = u - std.f32.floor(u)
+    // Perimeter shares: front, right side, back, left side.
+    let (x, z) = if r < 0.31 { (mix(-hx, hx, r / 0.31), hz) }
+        else if r < 0.5 { (hx, mix(hz, -hz, (r - 0.31) / 0.19)) }
+        else if r < 0.81 { (mix(hx, -hx, (r - 0.5) / 0.31), -hz) }
+        else { (-hx, mix(-hz, hz, (r - 0.81) / 0.19)) }
+    // Round the four corners.
+    let c: f32 = 0.0075
+    let ax = std.f32.abs(x) - hx + c
+    let az = std.f32.abs(z) - hz + c
+    let (px, pz) = if ax > 0.0 && az > 0.0 {
+        let l = std.f32.sqrt(ax * ax + az * az)
+        (side_of(x) * (hx - c + ax / l * c), side_of(z) * (hz - c + az / l * c))
+    } else { (x, z) }
+    let y = BAG_TALL * h
+    let full = std.f32.sin(std.f32.PI * std.f32.clamp(h * 0.93 + 0.035, 0.0, 1.0))
+    let bulge = 1.0 + 0.055 * full - 0.015 * soft(0.86, 1.0, h)
+    let belly = v(px * bulge, y, pz * (1.0 + 0.15 * full * (1.0 - 0.7 * std.f32.pow(std.f32.abs(px) / hx, 3.0))))
+    let out = v(px / hx * std.f32.pow(std.f32.abs(px) / hx, 3.0), 0.0, pz / hz * std.f32.pow(std.f32.abs(pz) / hz, 3.0)).unit()
+    let foot = soft(0.0, 0.05, h) * 0.6 + 0.4
+    belly.add(out.mul(crease(n, belly) * foot))
+}
+
+priv fn bag_body() -> bloodshot.Mesh3D {
+    let n = bloodshot.Noise { seed: 57u32 }
+    let m = bloodshot.Mesh3D {}
+    sheet(mut m, 420u32, 220u32, false, { u, w => bag_point(n, u, w) })
+    for uv in mut m.uvs {
+        // The print fills the front and the back; the sides carry only its bands.
+        let s = if uv.u < 0.31 { uv.u / 0.31 } else if uv.u < 0.5 { 0.004 } else if uv.u < 0.81 { (uv.u - 0.5) / 0.31 } else { 0.004 }
+        uv.u = std.f32.clamp(s, 0.004, 0.996)
+    }
+    m
+}
+
+/// The folded top: the paper laid over itself and glued down.
+priv fn bag_top() -> bloodshot.Mesh3D {
+    let n = bloodshot.Noise { seed: 58u32 }
+    let m = bloodshot.Mesh3D {}
+    let hx = BAG_WIDE * 0.5 * 1.0
+    let hz = BAG_DEEP * 0.5 * 1.0
+    sheet(mut m, 160u32, 100u32, true, { u, w =>
+        let x = (u - 0.5) * 2.0
+        let z = (w - 0.5) * 2.0
+        let edge = std.f32.max(std.f32.abs(x), std.f32.abs(z))
+        // Two long flaps meet off the middle, two short ones tuck in underneath as triangles.
+        let lap = 0.0012 * soft(0.16, 0.13, z) + 0.0009 * soft(0.0, 0.03, std.f32.abs(x) - 0.62 - 0.30 * std.f32.abs(z))
+        let p = v(x * hx * 0.992, BAG_TALL + 0.0010 + 0.0026 * (1.0 - edge * edge) + lap, z * hz * 0.992)
+        p.add(v(0.0, crease(n, p) * 0.8 * (1.0 - std.f32.pow(edge, 8.0)), 0.0))
+    })
+    m
+}
+
+// ---- the label ----
+
+/// A paper label glued over the ribs of the lid, which show through it. Its top edge points to -Z.
+priv fn label_mesh() -> bloodshot.Mesh3D {
+    let n = bloodshot.Noise { seed: 64u32 }
+    let m = bloodshot.Mesh3D {}
+    sheet(mut m, 300u32, 180u32, false, { u, w =>
+        let x = (u - 0.5) * 0.1240
+        let z = (0.5 - w) * 0.0744
+        let rib = 0.00042 * soft(0.45, 1.0, std.f32.cos(x * TAU / 0.017))
+        let edge = std.f32.max(std.f32.abs(u - 0.5), std.f32.abs(w - 0.5)) * 2.0
+        v(x, 0.03125 + rib + 0.00016 * n.simplex3(x * 70.0, z * 70.0, 0.0).value + 0.00035 * std.f32.pow(edge, 14.0), z)
+    })
+    m
+}
+
+// ---- cleaver ----
+
+/// A cleaver in the XY plane, struck into wood: the edge faces -Y with its middle at the origin, the handle leaves along +X.
+@derive(Copy)
+priv struct Knife { blade: bloodshot.MeshId, grip: bloodshot.MeshId, rivet: bloodshot.MeshId }
+
+priv const BLADE_LONG: f32 = 0.178
+priv const BLADE_TALL: f32 = 0.094
+
+priv fn cleaver_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for side in [1.0f32, -1.0] {
+        sheet(mut m, 90u32, 60u32, side < 0.0, { u, w =>
+            // Rounded shoulders, a slightly bellied edge, and a bevel ground along the bottom.
+            let x = (u - 0.5) * BLADE_LONG
+            let e = std.f32.abs(u - 0.5) * 2.0
+            let top = BLADE_TALL - 0.0060 * std.f32.pow(e, 9.0) - 0.0035 * (1.0 - u)
+            let low = 0.0040 * std.f32.pow(e, 4.0)
+            let y = mix(low, top, w)
+            let thick = 0.0017 * soft(-0.02, 0.17, w) + 0.00006
+            v(x, y, side * thick)
+        })
+    }
+    m
+}
+
+priv fn grip_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let knots = [
+        bloodshot.section3d(v(0.0085, -0.002, 0.0), 0.0110, 0.0068), bloodshot.section3d(v(0.0085, 0.004, 0.0), 0.0128, 0.0082), bloodshot.section3d(v(0.0095, 0.030, 0.0), 0.0118, 0.0088)
+        bloodshot.section3d(v(0.0100, 0.062, 0.0), 0.0122, 0.0092), bloodshot.section3d(v(0.0085, 0.092, 0.0), 0.0135, 0.0092), bloodshot.section3d(v(0.0055, 0.112, 0.0), 0.0128, 0.0084), bloodshot.section3d(v(0.0045, 0.1165, 0.0), 0.0085, 0.0050)
+    ]
+    m.sweep(knots, v(1.0, 0.0, 0.0), 40, 14)
+    m
+}
+
+// ---- tea towel in the basket ----
+
+/// Inside half length and half depth of the basket at its rim, and the height of that rim.
+priv const NEST_X: f32 = 0.1180
+priv const NEST_Z: f32 = 0.0890
+priv const NEST_RIM: f32 = 0.0800
+
+/// What the egg does to the towel: how far its weight pulls the cloth down, and where its lowest point is, in the basket's own space.
+@derive(Copy)
+priv struct Press { sag: f32 = 0.0, foot: bloodshot.V3 = bloodshot.V3 { x: 0.0, y: 1.0, z: 0.0 } }
+
+/// The egg in pose `e`, lying in the basket.
+priv fn press_of(e: bloodshot.Transform3D, sag: f32) -> Press {
+    let basket = bloodshot.Transform3D.at(BASKET_AT).yaw(BASKET_YAW)
+    let d = lowest(e).sub(basket.origin)
+    Press { sag, foot: v(d.dot(basket.x), d.y, d.dot(basket.z)) }
+}
+
+/// The towel at `a`, `b` in -1..1: down in the basket, up its walls, over the rim and hanging outside.
+priv fn towel(a: f32, b: f32, press: Press) -> bloodshot.V3 {
+    let n = bloodshot.Noise { seed: 77u32 }
+    let d = std.f32.pow(std.f32.pow(std.f32.abs(a), 3.2) + std.f32.pow(std.f32.abs(b), 3.2), 1.0 / 3.2) + 0.00001
+    let ux = a / d
+    let uz = b / d
+    // How far out and how high the cloth is on its way from the middle to the hem.
+    let ragged = d * (1.0 + 0.05 * n.simplex3(ux * 1.6, uz * 1.6, 3.0).value)
+    let out = track([(0.0, 0.0), (0.50, 0.74), (0.62, 0.88), (0.80, 1.00), (0.86, 1.095), (0.915, 1.168), (1.10, 1.190)], ragged)
+    let up = track([(0.0, 0.0400), (0.50, 0.0405), (0.62, 0.0480), (0.80, 0.0800), (0.86, 0.0905), (0.915, 0.0800), (1.10, 0.0520)], ragged)
+    // The basket has squarer corners than the cloth inside it.
+    let square = mix(1.0, std.f32.pow(std.f32.max(std.f32.pow(std.f32.abs(ux), 8.0) + std.f32.pow(std.f32.abs(uz), 8.0), 0.01), -1.0 / 8.0), soft(0.80, 0.91, ragged))
+    let p = v(ux * out * square * NEST_X, up, uz * out * square * NEST_Z)
+    // Folds: soft pillows inside, pleats that run out over the rim.
+    let turn = std.f32.atan2(uz, ux)
+    let pleat = std.f32.sin(turn * 11.0 + 2.4 * n.simplex3(ux * 1.3, uz * 1.3, 9.0).value) + 0.5 * std.f32.sin(turn * 23.0 + 1.0)
+    // Outside, the wicker holds the pleats off.
+    let sway = mix(pleat, 0.45 * (pleat + 1.5), soft(0.84, 0.92, ragged))
+    let wall = soft(0.55, 0.88, d)
+    let q = p.mul(1000.0)
+    let slow = n.simplex3(q.x * 0.0125 + 3.0, q.z * 0.0150, 1.0).value
+    let quick = n.simplex3(q.x * 0.026 + q.z * 0.010 + 7.0, q.z * 0.024, 5.0).value
+    let middle = std.f32.sqrt(p.x * p.x + p.z * p.z)
+    let gather = std.f32.cos(turn * 7.0 + 1.6 * slow) * soft(0.016, 0.040, middle) * soft(0.090, 0.050, middle)
+    let pillow = 0.0052 * (0.5 + 0.5 * slow) + 0.0024 * quick + 0.0019 * gather
+    let l = v(ux / NEST_X, 0.0, uz / NEST_Z).unit()
+    let sag = std.f32.exp(-(p.x * p.x + p.z * p.z) / (0.034 * 0.034))
+    let bed = up + (1.0 - wall) * pillow * (1.0 - 0.75 * sag * std.f32.min(press.sag * 330.0, 1.0)) - press.sag * sag
+    // Under the egg it follows the shell, and lets go of it gently.
+    let fx = p.x - press.foot.x
+    let fz = p.z - press.foot.z
+    let far = std.f32.sqrt(fx * fx + fz * fz)
+    let over = press.foot.y + 0.0002 + egg_under(far) + 20.0 * std.f32.max(far - EGG_WIDE, 0.0) - bed
+    let k: f32 = 0.0045
+    let near = std.f32.max(k - std.f32.abs(over), 0.0) / k
+    let y = bed + std.f32.min(over, 0.0) - near * near * k * 0.25
+    v(p.x, y, p.z).add(l.mul(0.0042 * sway * wall * soft(0.60, 1.05, d))).add(v(0.0, 0.0022 * pleat * soft(0.75, 0.86, d) * (1.0 - soft(0.90, 1.0, d)), 0.0))
+}
+
+/// The towel right above or below `x`, `z` in the basket's own space, and which way it faces there. Nothing beyond its hem.
+priv fn towel_under(x: f32, z: f32, press: Press) -> Option<(bloodshot.V3, bloodshot.V3)> {
+    let a = 0.62 * x / NEST_X
+    let b = 0.62 * z / NEST_Z
+    for _ in 0u32..24u32 {
+        let p = towel(a, b, press)
+        a = std.f32.clamp(a + 0.62 * (x - p.x) / NEST_X, -0.95, 0.95)
+        b = std.f32.clamp(b + 0.62 * (z - p.z) / NEST_Z, -0.95, 0.95)
+    }
+    let p = towel(a, b, press)
+    if std.f32.abs(p.x - x) + std.f32.abs(p.z - z) > 0.002 { return .None }
+    let e: f32 = 0.006
+    let face = towel(a, b + e, press).sub(towel(a, b - e, press)).cross(towel(a + e, b, press).sub(towel(a - e, b, press))).unit()
+    .Some((p, face))
+}
+
+// ---- what the avalanche leaves behind ----
+
+/// Thickness of the flour on the counter at `x`, `z`. Below nothing the wood shows. The blast has combed it away from the stove, and it lies in banks against whatever stood in its way.
+priv fn drift(n: bloodshot.Noise, x: f32, z: f32) -> f32 {
+    let rx = x - 0.76
+    let rz = z - 0.03
+    let far = std.f32.sqrt(rx * rx + rz * rz)
+    let side = std.f32.atan2(rz, -rx)
+    let comb = 0.62 * n.simplex3(side * 8.0, far * 2.1, 1.0).value + 0.38 * n.simplex3(side * 21.0, far * 4.0, 4.0).value
+    let lumps = 0.55 * n.simplex3(x * 8.0, z * 9.0, 2.0).value + 0.30 * n.simplex3(x * 27.0, z * 27.0, 5.0).value + 0.10 * n.simplex3(x * 90.0, z * 90.0, 8.0).value + 0.05 * n.simplex3(x * 260.0, z * 260.0, 11.0).value
+    let bank = 0.0
+    for b in [(-0.460f32, -0.130f32, 0.088f32, 0.064f32), (-0.80, -0.055, 0.120, 0.053), (-0.130, -0.082, 0.150, 0.075)] {
+        let (cx, cz, hx, hz) = b
+        let ox = std.f32.max(std.f32.abs(x - cx) - hx, 0.0)
+        let oz = std.f32.max(std.f32.abs(z - cz) - hz, 0.0)
+        let lee = if x > cx { 1.0f32 } else { 0.45 }
+        bank += 0.0095 * lee * std.f32.exp(-std.f32.sqrt(ox * ox + oz * oz) / 0.013)
+    }
+    let wall = 0.018 * std.f32.exp((WALL_Z - z) / 0.030)
+    let edge = soft(0.296, 0.262, z)
+    // Only near something that broke the wind does it lie deep.
+    (-0.0006 + 0.0021 * comb + 0.0026 * lumps) * edge + (bank + wall) * (0.62 + 0.75 * lumps) - 0.0016 * (1.0 - edge)
+}
+
+priv fn drift_mesh() -> bloodshot.Mesh3D {
+    let n = bloodshot.Noise { seed: 31u32 }
+    let m = bloodshot.Mesh3D {}
+    sheet(mut m, 760u32, 400u32, true, { u, w =>
+        let x = mix(-1.02, 0.36, u)
+        let z = mix(-0.349, 0.297, w)
+        v(x, drift(n, x, z), z)
+    })
+    m
+}
+
+priv fn cloth_mesh(press: Press) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    sheet(mut m, 260u32, 220u32, true, { u, w => towel(u * 2.0 - 1.0, w * 2.0 - 1.0, press) })
+    // Metres of cloth, so the check keeps its size.
+    for uv in mut m.uvs { uv = bloodshot.UV3D { u: uv.u * 0.42 * 6.0, v: uv.v * 0.36 * 6.0 } }
+    m
+}

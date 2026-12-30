@@ -1,0 +1,341 @@
+/// How it ends: the egg in the towel, what comes out of it, and the next morning.
+namespace bloodshot.free_range
+
+/// Where the shell splits, as an angle from its blunt end. What is above becomes a hat.
+priv const CRACK: f32 = 1.86
+
+/// Small extras: a sphere, a splinter of light, the big tray.
+priv struct Trims { ball: bloodshot.MeshId, ray: bloodshot.MeshId, comet: bloodshot.MeshId, dot: bloodshot.MeshId, tray: bloodshot.MeshId, chips: Vec<bloodshot.MeshId>, fallen: Vec<Fallen> }
+
+priv fn build_trims(mut g: bloodshot.Geometry3D) -> Trims {
+    // A millimetre of streak: all head, thinning to nothing behind.
+    let comet = bloodshot.Mesh3D {}
+    comet.push_tube(v(0.0, -0.0005, 0.0), v(0.0, 0.00036, 0.0), bloodshot.TubeOptions { r0: 0.0, r1: 0.000036, segments: 8, cap: false })
+    comet.push_tube(v(0.0, 0.00036, 0.0), v(0.0, 0.0005, 0.0), bloodshot.TubeOptions { r0: 0.000036, r1: 0.0, segments: 8, cap: false })
+    Trims {
+        comet: g.add(move comet), ball: g.add(bloodshot.Mesh3D.sphere(1.0, 4)), ray: g.add(bloodshot.Mesh3D.cylinder(0.00006, 0.0010, 8, true)), dot: g.add(bloodshot.Mesh3D.sphere(0.00045, 3)), tray: g.add(tray_mesh(6u32, 5u32)), chips: [g.add(chip_mesh(3u32)), g.add(chip_mesh(4u32)), g.add(chip_mesh(5u32))], fallen: falls(press_of(nested(0.0), SAG)) }
+}
+
+/// A splinter of eggshell, a few millimetres across, slightly curved.
+priv fn chip_mesh(seed: u32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let n: u32 = 5
+    for side in 0u32..2u32 {
+        let up = if side == 0u32 { 1.0f32 } else { -1.0 }
+        let base = m.positions.len()
+        m.vertex(v(0.0, 0.00020 * up + 0.00012, 0.0), v(0.0, up, 0.0), 0.5, 0.5)
+        for k in 0u32..n {
+            let a = TAU * (k.to_f32() + 0.6 * dice(seed, k)) / n.to_f32()
+            let r = 0.0016 * (0.55 + 0.9 * dice(seed + 7u32, k))
+            m.vertex(v(r * std.f32.cos(a), 0.00020 * up - 0.00010, r * std.f32.sin(a)), v(0.12 * std.f32.cos(a), up, 0.12 * std.f32.sin(a)).unit(), 0.5, 0.5)
+        }
+        for k in 0u64..n.to_u64() {
+            let p = base + 1u64 + k
+            let q = base + 1u64 + (k + 1u64) % n.to_u64()
+            if side == 0u32 { m.triangle(base, q, p) } else { m.triangle(base, p, q) }
+        }
+    }
+    m
+}
+
+/// A blow from inside: when it comes, how many bits of shell it knocks off the front of the crack, and how fast they fly.
+@derive(Copy)
+priv struct Knock { born: f32, count: u32, kick: f32, seed: u32 }
+
+priv const KNOCKS: [Knock; 3] = [
+    Knock { born: FIRST_CRACK, count: 3u32, kick: 0.15, seed: 301u32 }, Knock { born: FIRST_CRACK + 0.65, count: 5u32, kick: 0.21, seed: 317u32 }, Knock { born: 5.50, count: 22u32, kick: 0.62, seed: 331u32 }
+]
+
+/// How a bit of shell comes down: after how long and where it touches the towel, and how it lies in the end.
+@derive(Copy)
+priv struct Fallen { after: f32, spot: bloodshot.V3, rest: bloodshot.Transform3D }
+
+priv fn draw_chips(mut s: bloodshot.Scene3D, r: Rig, t: f32, t2: f32) {
+    let n: u64 = 0
+    for k in KNOCKS {
+        for i in 0u32..k.count {
+            let end = r.trims.fallen[n]
+            n += 1u64
+            if t < k.born { continue }
+            let mat = if dice(k.seed + 3u32, i) > 0.45 { r.eggs.skins[0].clone() } else { r.eggs.lining.clone() }
+            let big = 0.55 + 0.75 * dice(k.seed + 4u32, i)
+            s.moving_instance_trs(r.trims.chips[(i % 3u32).to_u64()], chip_at(k, i, t - k.born, end).scaled(big, 1.0, big), chip_at(k, i, t2 - k.born, end).scaled(big, 1.0, big), mat)
+        }
+    }
+}
+
+/// Bit `i` of a knock in free fall, `q` seconds after it.
+priv fn chip_flying(k: Knock, i: u32, q: f32) -> bloodshot.V3 {
+    let hard = k.kick > 0.3
+    let way = heading(0.95 + (if hard { 3.1 } else { 0.7 }) * jolt(k.seed, i))
+    let out = 0.0225 + q * k.kick * (0.30 + 0.55 * dice(k.seed + 2u32, i))
+    let rise = k.kick * (0.8 + 0.9 * dice(k.seed + 5u32, i)) * (if hard { 1.0 } else { 0.1 })
+    NEST.add(v(way.x * out, 0.0085 + 0.003 * jolt(k.seed + 1u32, i) + rise * q - 4.905 * q * q, way.z * out))
+}
+
+/// Up, over and down onto the towel, and down the slope to where the cloth holds it.
+priv fn chip_at(k: Knock, i: u32, q: f32, end: Fallen) -> bloodshot.Transform3D {
+    if q < end.after { return placed(chip_flying(k, i, q), spin(any_direction(k.seed + 8u32, i), 26.0 * q * (0.5 + dice(k.seed + 9u32, i)))) }
+    placed(end.rest.origin.lerp(end.spot, std.f32.exp(-(q - end.after) / 0.045)), end.rest)
+}
+
+/// Follows every bit of shell to where it ends up on a towel with the egg in it.
+priv fn falls(press: Press) -> Vec<Fallen> {
+    let basket = bloodshot.Transform3D.at(BASKET_AT).yaw(BASKET_YAW)
+    let out: Vec<Fallen> = []
+    for k in KNOCKS {
+        for i in 0u32..k.count {
+            let after: f32 = 0.0
+            let p = v(0.0, 0.0, 0.0)
+            let bed = v(0.0, 0.0, 0.0)
+            let face = v(0.0, 1.0, 0.0)
+            while after < 0.6 {
+                after += 0.002
+                let d = chip_flying(k, i, after).sub(basket.origin)
+                p = v(d.dot(basket.x), d.y, d.dot(basket.z))
+                let (at, up) = towel_under(p.x, p.z, press) ?? (v(p.x, 0.002, p.z), v(0.0, 1.0, 0.0))
+                bed = at
+                face = up
+                if p.y <= bed.y { break }
+            }
+            let spot = bed.add(face.mul(0.0003))
+            for _ in 0u32..120u32 {
+                if face.y > 0.86 { break }
+                let (at, up) = towel_under(bed.x + 0.0005 * face.x, bed.z + 0.0005 * face.z, press) ?? (bed, v(0.0, 1.0, 0.0))
+                bed = at
+                face = up
+            }
+            let lie = basket.vector(face.add(v(0.10 * jolt(k.seed + 6u32, i), 0.0, 0.10 * jolt(k.seed + 10u32, i))).unit())
+            out.push(Fallen {
+                after, spot: basket.point(spot)
+                rest: bloodshot.Transform3D.align_y(basket.point(bed.add(face.mul(0.0003))), lie).compose(spin(v(0.0, 1.0, 0.0), TAU * dice(k.seed + 11u32, i)))
+            })
+        }
+    }
+    out
+}
+
+/// Flake `i`, sinking `drop` metres a second. Most of it is low down already, so it thins out as it lands.
+priv fn flake_at(n: bloodshot.Noise, i: u32, drop: f32, t: f32) -> bloodshot.V3 {
+    let high = 0.03 + 0.62 * std.f32.pow(dice(62u32, i), 1.35)
+    let swing = v(n.simplex3(i.to_f32() * 0.37, t * 0.45, 1.0).value, 0.0, n.simplex3(i.to_f32() * 0.37, t * 0.45, 9.0).value)
+    v(-0.78 + 0.62 * dice(63u32, i), high - drop * t, -0.32 + 0.50 * dice(64u32, i)).add(swing.mul(0.013))
+}
+
+/// Flour coming down out of the air, thinner and thinner. `t` counts from the landing.
+priv fn draw_snow(mut s: bloodshot.Scene3D, t: f32) {
+    let n = bloodshot.Noise { seed: 5u32 }
+    let cloud = bloodshot.SphereCloud3D {}
+    for i in 0u32..5200u32 {
+        let size = dice(61u32, i)
+        let radius = 0.00010 + 0.00046 * size * size * size * size
+        let drop = 0.020 + 95.0 * radius
+        let p = flake_at(n, i, drop, t)
+        if p.y < 0.0 { continue }
+        cloud.push_droplet(bloodshot.Droplet { position: p, radius, velocity: flake_at(n, i, drop, t + SHUTTER).sub(p), stretch: 0.6 + 0.4 * dice(65u32, i), axis: .Some(any_direction(66u32, i)), tint: v(1.0, 1.0, 1.0) })
+    }
+    s.sphere_cloud(cloud, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.94, 0.93, 0.90), roughness: 0.95, specular_weight: 0.3, diffuse_transmission: 0.5 })
+}
+
+/// Second in the landing shot when the egg hits the towel.
+priv const PLOP: f32 = 0.125
+
+/// How far the towel sags with an egg at rest in it.
+priv const SAG: f32 = 0.0030
+
+/// How far it sags as the egg comes down.
+priv fn sag_at(t: f32) -> f32 {
+    let q = t - PLOP
+    if q <= 0.0 { return 0.0 }
+    SAG + 0.016 * std.f32.exp(-q / 0.16) * std.f32.sin(TAU * 3.4 * q) - SAG * std.f32.exp(-q / 0.030)
+}
+
+/// Down out of the sky, a bounce, and it rights itself in the hollow.
+priv fn landing(t: f32) -> bloodshot.Transform3D {
+    let q = t - PLOP
+    let up = v(0.10, 1.0, 0.12)
+    if q < 0.0 { return placed(NEST.add(v(-1.70 * q * 0.45, -3.35 * q - 4.9 * q * q + 0.004, 0.10 * -q)), spin(v(0.34, 0.20, 1.0).unit(), 1.25 + 9.0 * q)) }
+    let hop = 0.040 * bounce(q, 0.24) + 0.010 * bounce(q - 0.24, 0.14)
+    let lean = 1.25 * (1.0 - soft(0.02, 0.62, q)) + 0.20 * wobble(q - 0.42, 2.2, 0.30)
+    let _ = up
+    placed(NEST.add(v(0.0, hop - 0.55 * (sag_at(t) - SAG), 0.0)), spin(v(0.34, 0.20, 1.0).unit(), lean + 0.12))
+}
+
+/// The pose of the lower shell while it hatches.
+priv fn nested(t: f32) -> bloodshot.Transform3D {
+    let knock = 0.055 * wobble(t - 1.60, 3.3, 0.22) + 0.040 * wobble(t - 2.30, 3.9, 0.16) + 0.045 * wobble(t - 2.95, 3.9, 0.16) + 0.07 * wobble(t - 5.50, 3.0, 0.24)
+    let turn = spin(v(0.34, 0.20, 1.0).unit(), 0.12).compose(spin(v(1.0, 0.0, 0.25).unit(), knock))
+    let foot = v(0.0, -EGG_HALF, 0.0)
+    placed(NEST.add(foot).sub(turn.vector(foot)), turn)
+}
+
+/// How far the chick is out of the shell: 0 tucked in, 1 up.
+priv fn risen(t: f32) -> f32 {
+    let peek = 0.30 * (snap(ramp(3.50, 3.68, t)) - snap(ramp(4.92, 5.00, t)))
+    let q = t - 5.50
+    let pop = if q <= 0.0 { 0.0 } else { 1.0 - std.f32.exp(-q / 0.10) * std.f32.cos(TAU * 2.6 * q) }
+    std.f32.max(peek, pop)
+}
+
+priv fn mood_at(t: f32) -> Mood {
+    let look = track([(3.60, 0.0), (3.85, 0.0), (4.00, -0.50), (4.30, -0.50), (4.45, 0.50), (4.92, 0.50), (5.40, 0.0), (6.20, 0.0), (6.36, -0.55), (6.75, -0.55), (6.92, 0.42), (7.30, 0.42), (7.44, 0.0), (9.22, 0.0), (9.38, -0.44), (10.02, -0.44), (10.20, 0.0), (11.25, 0.0)], t)
+    // It reads its own caption as it is typed.
+    let read = snap(ramp(9.22, 9.38, t)) - snap(ramp(10.02, 10.20, t))
+    let peep = std.f32.max(bounce(t - 7.62, 0.26), 0.8 * bounce(t - 8.02, 0.16))
+    let shut = std.f32.max(std.f32.max(bounce(t - 5.86, 0.16), bounce(t - 6.08, 0.14)), std.f32.max(bounce(t - 7.12, 0.14), std.f32.max(bounce(t - 8.72, 0.15), bounce(t - 10.06, 0.15))))
+    Mood { turn: look, nod: -0.16 * peep + 0.05 + 0.13 * read, tilt: 0.16 * snap(ramp(8.40, 8.56, t)), peep, blink: shut }
+}
+
+/// The egg opens.
+priv fn draw_hatch(mut s: bloodshot.Scene3D, r: Rig, t: f32, t2: f32) {
+    let a = nested(t)
+    let b = nested(t2)
+    let skin = bloodshot.Material3D { diffuse_transmission: 0.22, subsurface_radius: grey(0.0), weather: dusted(0.25), ..r.eggs.skins[0].clone() }
+    if t < FIRST_CRACK {
+        s.moving_instance_trs(r.eggs.whole, a, b, bloodshot.Material3D { weather: dusted(0.25), ..r.eggs.skins[0].clone() })
+        return
+    }
+    draw_chips(mut s, r, t, t2)
+    s.moving_instance_trs(r.halves[0], a, b, skin.clone())
+    s.moving_instance_trs(r.halves[1], a, b, r.eggs.lining.clone())
+    let h0 = hat_at(a, t)
+    let h1 = hat_at(b, t2)
+    s.moving_instance_trs(r.halves[2], h0, h1, skin)
+    s.moving_instance_trs(r.halves[3], h0, h1, r.eggs.lining.clone())
+    if risen(t) > 0.0 { draw_chick(mut s, r.chick, chick_at(a, t), mood_at(t), risen(t) > 0.55) }
+}
+
+/// When the shell gives.
+priv const FIRST_CRACK: f32 = 2.30
+
+/// How far the crack gapes on the side we see, in radians.
+priv fn gape(t: f32) -> f32 { 0.011 * snap(ramp(FIRST_CRACK, FIRST_CRACK + 0.06, t)) + 0.015 * snap(ramp(FIRST_CRACK + 0.65, FIRST_CRACK + 0.72, t)) }
+
+/// The middle of the chick's head at rest, seen from the middle of the egg.
+priv fn chick_at(shell: bloodshot.Transform3D, t: f32) -> bloodshot.Transform3D {
+    let up = mix(-0.0035, 0.0235, risen(t))
+    shell.compose(placed(v(0.0, up, 0.0), spin(v(0.0, 1.0, 0.0), 0.42)))
+}
+
+/// The upper shell rides on the head once it has come loose.
+priv fn hat_at(shell: bloodshot.Transform3D, t: f32) -> bloodshot.Transform3D {
+    let k = risen(t)
+    // It hinges on the far side of the crack.
+    let near = heading(0.95)
+    let far_rim = v(-near.x * 0.0215, 0.0083, -near.z * 0.0215)
+    let lift = spin(near.cross(v(0.0, 1.0, 0.0)), gape(t))
+    let ajar = placed(shell.origin.add(far_rim).sub(lift.vector(far_rim)), lift.compose(bloodshot.Transform3D { origin: v(0.0, 0.0, 0.0), ..shell }))
+    if k <= 0.0 { return ajar }
+    let head = head_pose(chick_at(shell, t), mood_at(t))
+    let slip = 0.10 * snap(ramp(10.56, 10.71, t))
+    let sit = head.compose(placed(v(0.0, 0.0062, -0.0030), spin(v(1.0, 0.0, 0.0), -0.24 + 2.2 * slip).compose(spin(v(0.0, 0.0, 1.0), 0.10)))).compose(bloodshot.Transform3D.at(v(0.0, -0.0062, 0.0)))
+    let free = soft(0.04, 0.45, k)
+    let loose = ajar.compose(bloodshot.Transform3D.at(v(0.0, 0.0270 * k, 0.0)))
+    placed(loose.origin.lerp(sit.origin, free), turned(loose, sit, free))
+}
+
+/// Next morning. Thirty of them.
+priv fn draw_revolt(mut s: bloodshot.Scene3D, r: Rig, t: f32, t2: f32) {
+    let at = bloodshot.Transform3D.at(v(-0.300, 0.0, 0.108)).yaw(0.09)
+    s.instance(r.trims.tray, at, r.set.pulp.clone())
+    for i in 0u32..6u32 {
+        for j in 0u32..5u32 {
+            let n = i * 5u32 + j
+            let cup = v((i.to_f32() - 2.5) * CELL, 0.0338, (j.to_f32() - 2.0) * CELL)
+            let start = if n == 28u32 { 1.30f32 } else if n == 23u32 { 1.95 } else if n == 19u32 { 2.12 } else { 2.75 + 0.35 * dice(n, 4u32) }
+            let k = 1.0 + 0.045 * jolt(n, 9u32)
+            s.moving_instance_trs(r.eggs.whole, at.compose(rattle(cup, n, t - start)).scaled(k, k, k), at.compose(rattle(cup, n, t2 - start)).scaled(k, k, k), r.eggs.skins[(n * 7u32 % 3u32).to_u64()].clone())
+        }
+    }
+    let shell = placed(v(-0.075, EGG_HALF + 0.0004, 0.190), spin(v(0.0, 1.0, 0.0), -1.17))
+    // It speaks to them. They answer. It looks at us.
+    let us = snap(ramp(3.20, 3.38, t))
+    let ear = snap(ramp(1.36, 1.50, t)) - snap(ramp(2.75, 2.88, t))
+    let m = Mood { turn: -0.40 + 1.16 * us, peep: std.f32.max(bounce(t - 0.55, 0.24), bounce(t - 0.95, 0.16)), nod: 0.06 - 0.10 * bounce(t - 0.55, 0.24), tilt: 0.24 * ear, blink: std.f32.max(bounce(t - 1.62, 0.14), bounce(t - 3.86, 0.15)) }
+    s.instance(r.halves[0], shell, r.eggs.skins[0].clone())
+    s.instance(r.halves[1], shell, r.eggs.lining.clone())
+    let c = shell.compose(placed(v(0.0, 0.0235, 0.0), spin(v(0.0, 1.0, 0.0), 0.42)))
+    draw_chick(mut s, r.chick, c, m, true)
+    let head = head_pose(c, m)
+    let hat = head.compose(placed(v(0.0, 0.0062, -0.0030), spin(v(1.0, 0.0, 0.0), -0.24).compose(spin(v(0.0, 0.0, 1.0), 0.10)))).compose(bloodshot.Transform3D.at(v(0.0, -0.0062, 0.0)))
+    s.instance(r.halves[2], hat, r.eggs.skins[0].clone())
+    s.instance(r.halves[3], hat, r.eggs.lining.clone())
+}
+
+/// How far the lid of the last box is open. Something knocks.
+priv fn ajar(t: f32) -> f32 { 0.034 * bounce(t - 1.42, 0.13) + 0.060 * bounce(t - 1.64, 0.15) + 0.200 * bounce(t - 2.14, 0.20) }
+
+/// The name of the film, on the lid of a box that is not as quiet as it looks.
+priv fn draw_title(mut s: bloodshot.Scene3D, r: Rig, t: f32, t2: f32) {
+    let a = title_box(t)
+    let b = title_box(t2)
+    s.moving_instance_trs(r.set.tray, a, b, r.set.pulp.clone())
+    let shut_a = a.compose(placed(v(0.0, TRAY_TALL - 0.001, -CELL - 0.0085), spin(v(1.0, 0.0, 0.0), -ajar(t))))
+    let shut_b = b.compose(placed(v(0.0, TRAY_TALL - 0.001, -CELL - 0.0085), spin(v(1.0, 0.0, 0.0), -ajar(t2))))
+    s.moving_instance_trs(r.set.lid, shut_a, shut_b, r.set.pulp.clone())
+    let mid = bloodshot.Transform3D.at(v(0.0, 0.0, CELL + 0.0085))
+    s.moving_instance_trs(r.set.label, shut_a.compose(mid), shut_b.compose(mid), r.set.label_print.clone())
+}
+
+priv fn title_box(t: f32) -> bloodshot.Transform3D {
+    let jump = 0.0007 * bounce(t - 1.42, 0.10) + 0.0012 * bounce(t - 1.64, 0.11) + 0.0042 * bounce(t - 2.14, 0.17)
+    let yaw = 0.08 + 0.010 * snap(ramp(1.42, 1.50, t)) - 0.018 * snap(ramp(1.64, 1.74, t)) + 0.030 * snap(ramp(2.14, 2.30, t))
+    placed(v(-0.080, jump, 0.070), spin(v(0.0, 1.0, 0.0), yaw))
+}
+
+/// Egg `n` in its cup, rattling since `q`.
+priv fn rattle(cup: bloodshot.V3, n: u32, q: f32) -> bloodshot.Transform3D {
+    let on = if q <= 0.0 { 0.0f32 } else if n == 28u32 || n == 23u32 || n == 19u32 { std.f32.max(std.f32.exp(-q / 0.18), soft(2.75 - 1.95, 3.2 - 1.95, q)) } else { 1.0 }
+    let w = 0.075 * on * std.f32.sin(TAU * (3.6 + 1.2 * dice(n, 5u32)) * std.f32.max(q, 0.0))
+    let turn = spin(any_direction(n, 6u32).mul(1.0).add(v(0.0, 0.0, 0.001)).unit(), 0.0).compose(spin(heading(TAU * dice(n, 7u32)), w)).compose(spin(v(0.0, 1.0, 0.0), TAU * dice(n, 8u32)))
+    let pivot = v(0.0, -0.0150, 0.0)
+    placed(cup.add(pivot).sub(turn.vector(pivot)), turn)
+}
+
+/// One streak of spark from `a` to `b`.
+priv fn spit(mut s: bloodshot.Scene3D, r: Rig, a: bloodshot.V3, b: bloodshot.V3, wide: f32, light: bloodshot.V3) {
+    let along = b.sub(a)
+    let long = along.length()
+    if long < 0.00004 { return }
+    s.instance(r.trims.comet, bloodshot.Transform3D.align_y(a.lerp(b, 0.5), along.unit()).scaled(wide, long * 1000.0, wide), bloodshot.Material3D { albedo: grey(0.0), emission: light })
+}
+
+/// A crumb of flour meets the flame: a needle star of sparks, three times, each bigger.
+priv fn draw_spark(mut s: bloodshot.Scene3D, r: Rig, t: f32) {
+    let p = crumb_at(t)
+    if t < 0.910 { s.instance(r.trims.dot, bloodshot.Transform3D.at(p), bloodshot.Material3D { albedo: v(0.90, 0.885, 0.85), roughness: 0.95 }) }
+    for k in 0u32..3u32 {
+        let start = [0.910f32, 1.243, 1.410][k.to_u64()]
+        let q = t - start
+        if q < 0.0 || q > 0.20 { continue }
+        let at = v(0.8015 + 0.004 * k.to_f32(), 0.0435 + 0.003 * jolt(k, 2u32), 0.004 + 0.006 * jolt(k, 3u32))
+        let big = 0.0070 + 0.0056 * k.to_f32()
+        let fade = std.f32.exp(-q / 0.075)
+        for i in 0u32..34u32 + 8u32 * k {
+            let id = i + 60u32 * k
+            let d = any_direction(id, 9u32)
+            let reach = big * (0.22 + 1.05 * dice(id, 10u32) * dice(id, 14u32) + 0.25 * dice(id, 15u32))
+            let slow = 0.030 + 0.050 * dice(id, 16u32)
+            let head = reach * (1.0 - std.f32.exp(-q / slow))
+            let tail = reach * (1.0 - std.f32.exp(-std.f32.max(q - 0.021, 0.0) / slow))
+            let heat = std.f32.exp(-q / (0.040 + 0.060 * dice(id, 17u32)))
+            let tint = v(1.0, 0.34, 0.06).lerp(v(1.0, 0.72, 0.38), heat)
+            spit(mut s, r, at.add(d.mul(tail)), at.add(d.mul(head)), 0.75 + 0.8 * dice(id, 18u32), tint.mul(420.0 * heat))
+            // Some of them burst once more at the end of their run.
+            if dice(id, 19u32) < 0.36 && q > 0.045 {
+                let tip = at.add(d.mul(head))
+                for j in 0u32..4u32 {
+                    let e = d.mul(0.8).add(any_direction(id * 5u32 + j, 20u32)).unit()
+                    spit(mut s, r, tip, tip.add(e.mul(big * 0.16 * (0.5 + dice(id * 5u32 + j, 21u32)) * std.f32.min((q - 0.045) / 0.03, 1.0))), 0.6, tint.mul(300.0 * heat))
+                }
+            }
+        }
+        // What is left of the crumb.
+        for j in 0u32..7u32 {
+            let e = any_direction(j + 9u32 * k, 22u32).mul(0.00030 * dice(j, 23u32))
+            let w = (0.16 + 0.24 * dice(j, 24u32)) * (0.5 + 0.5 * fade)
+            s.instance(r.trims.dot, bloodshot.Transform3D.at(at.add(e)).scaled(w, w, w), bloodshot.Material3D { albedo: grey(0.0), emission: v(1.0, 0.62, 0.26).mul(700.0 * fade) })
+        }
+        s.point_light(r.set.panel, bloodshot.PointLight3D { position: at.add(v(-0.002, 0.004, 0.002)), intensity: v(1.0, 0.42, 0.11).mul((0.010 + 0.012 * k.to_f32()) * fade), softening2: 0.0002, specular_scale: 0.0 })
+    }
+}

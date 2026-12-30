@@ -1,0 +1,100 @@
+/// Small helpers shared by every part of the film: vectors, easing, files and materials.
+namespace bloodshot.free_range
+
+priv const TAU: f32 = 6.2831855
+priv const DEG: f32 = 0.017453292
+
+@inline
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+@inline
+priv fn grey(x: f32) -> bloodshot.V3 { bloodshot.v3(x, x, x) }
+
+@inline
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Position of `x` between `a` and `b`, held at 0 and 1 outside.
+@inline
+priv fn ramp(a: f32, b: f32, x: f32) -> f32 { std.f32.clamp((x - a) / (b - a), 0.0, 1.0) }
+
+/// Smooth ramp for masks and shapes, never for the camera.
+@inline
+priv fn soft(a: f32, b: f32, x: f32) -> f32 {
+    let t = ramp(a, b, x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Random number in 0..1 for `(seed, i)`.
+@overflow(wrap)
+priv fn dice(seed: u32, i: u32) -> f32 {
+    let h = seed * 747796405u32 + i * 2891336453u32 + 1013904223u32
+    h = (h ^ (h >> 16u32)) * 2246822519u32
+    h = (h ^ (h >> 13u32)) * 3266489917u32
+    ((h ^ (h >> 16u32)) >> 8u32).to_f32() * (1.0 / 16777216.0)
+}
+
+/// Random number in -1..1.
+@inline
+priv fn jolt(seed: u32, i: u32) -> f32 { dice(seed, i) * 2.0 - 1.0 }
+
+/// Even random direction.
+priv fn any_direction(seed: u32, i: u32) -> bloodshot.V3 {
+    let y = jolt(seed, i)
+    let a = dice(seed ^ 0x5bd1e995u32, i) * TAU
+    let r = std.f32.sqrt(std.f32.max(1.0 - y * y, 0.0))
+    v(r * std.f32.cos(a), y, r * std.f32.sin(a))
+}
+
+/// Two unit vectors across `n`.
+priv fn across(n: bloodshot.V3) -> (bloodshot.V3, bloodshot.V3) {
+    let up = if std.f32.abs(n.y) < 0.9 { v(0.0, 1.0, 0.0) } else { v(1.0, 0.0, 0.0) }
+    let a = up.cross(n).unit()
+    (a, n.cross(a))
+}
+
+priv fn spin(axis: bloodshot.V3, angle: f32) -> bloodshot.Transform3D { bloodshot.Transform3D {}.rotated_about(axis, angle) }
+
+priv fn placed(p: bloodshot.V3, turn: bloodshot.Transform3D) -> bloodshot.Transform3D { bloodshot.Transform3D { origin: p, ..turn } }
+
+priv fn broken(detail: str) -> bloodshot.Error { bloodshot.Error { kind: bloodshot.ErrorKind.Io, detail: detail.clone() } }
+
+priv fn load(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bloodshot.Error } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail broken("cannot read $path") } }
+}
+
+priv fn picture(mut g: bloodshot.Geometry3D, path: str) -> bloodshot.Map3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    g.encoded_image(load(path)?.view_of())?
+}
+
+/// A scanned surface from `assets/free_range/textures`, `scale` tiles per metre.
+priv fn scanned(mut g: bloodshot.Geometry3D, id: str, scale: f32) -> bloodshot.Material3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let d = "assets/free_range/textures/$id/"
+    bloodshot.Material3D {
+        albedo: grey(1.0), roughness: 1.0, uv_scale: scale, specular_aa: 0.6
+        albedo_map: picture(mut g, "${d}diff.jpg")?, normal_map: picture(mut g, "${d}nor.jpg")?
+        roughness_map: picture(mut g, "${d}rough.jpg")?, ao_map: picture(mut g, "${d}ao.jpg")?
+    }
+}
+
+priv fn byte(x: f32) -> u8 { std.f32.clamp(x * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+
+/// Linear light to an sRGB byte, for painted colour maps.
+priv fn ink(x: f32) -> u8 {
+    let c = std.f32.clamp(x, 0.0, 1.0)
+    byte(if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 })
+}
+
+priv fn push_wide(mut out: Vec<u8>, x: f32) {
+    let q = std.f32.clamp((x * 0.5 + 0.5) * 65535.0 + 0.5, 0.0, 65535.0).to_u32()
+    out.push((q & 255u32).to_u8())
+    out.push((q >> 8u32).to_u8())
+}
+
+/// -1 or 1.
+@inline
+priv fn side_of(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+/// `n` with four digits, as the solver names its files.
+priv fn four(n: u32) -> str {
+    if n < 10u32 { "000$n" } else if n < 100u32 { "00$n" } else if n < 1000u32 { "0$n" } else { "$n" }
+}

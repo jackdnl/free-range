@@ -1,0 +1,167 @@
+/// What the avalanche leaves on the counter between its drifts: a grainy film on the bare wood, thickest
+/// beside the deep flour, and crumbs. Also rounds off scanned models that show their corners up close.
+namespace bloodshot.free_range
+
+/// The strip of counter that gets the film, in metres, and the size of its picture.
+priv const FILM_X: f32 = -1.02
+priv const FILM_Z: f32 = -0.349
+priv const FILM_WIDE: f32 = 1.040
+priv const FILM_DEEP: f32 = 0.646
+priv const FILM_COLS: u32 = 4096
+priv const FILM_ROWS: u32 = 2544
+
+priv struct Leavings { film: bloodshot.MeshId, veil: bloodshot.Map3D, crumbs: bloodshot.SphereCloud3D }
+
+/// Smooth random field in 0..1 with one bump per unit.
+priv fn grit(seed: u32, x: f32, z: f32) -> f32 {
+    let (ix, iz) = (std.f32.floor(x), std.f32.floor(z))
+    let (fx, fz) = (x - ix, z - iz)
+    let (a, b) = (fx * fx * (3.0 - 2.0 * fx), fz * fz * (3.0 - 2.0 * fz))
+    let k = (ix + 4096.0).to_u32() + (iz + 4096.0).to_u32() * 16384u32
+    mix(mix(dice(seed, k), dice(seed, k + 1u32), a), mix(dice(seed, k + 16384u32), dice(seed, k + 16385u32), a), b)
+}
+
+/// Share of the wood hidden at `x`, `z` where the drift is `h` metres thick. It thins out grain by grain, never at a line.
+priv fn cover(h: f32, x: f32, z: f32) -> f32 {
+    let p = ramp(-0.0012, 0.0001, h)
+    let grain = 0.44 * grit(1u32, x / 0.00055, z / 0.00055) + 0.32 * grit(2u32, x / 0.0016, z / 0.0016) + 0.24 * grit(3u32, x / 0.0064, z / 0.0064)
+    let full = 0.17 + 0.92 * std.f32.pow(p, 1.5)
+    std.f32.max(soft(grain - 0.09, grain + 0.09, full), 0.30 * p)
+}
+
+priv fn leavings(mut g: bloodshot.Geometry3D) -> Leavings fails { bloodshot.Error } {
+    let n = bloodshot.Noise { seed: 31u32 }
+    // The thickness changes slowly, so it is worked out every two millimetres and read back smoothly.
+    let (nx, nz) = (521u64, 324u64)
+    let thick: Vec<f32> = Vec.with_capacity(nx * nz)
+    for j in 0u64..nz { for i in 0u64..nx { thick.push(drift(n, FILM_X + i.to_f32() * 0.002, FILM_Z + j.to_f32() * 0.002)) } }
+    let raw: Vec<u8> = Vec.with_capacity(FILM_COLS.to_u64() * FILM_ROWS.to_u64() * 4u64)
+    for r in 0u32..FILM_ROWS {
+        let z = FILM_DEEP * (r.to_f32() + 0.5) / FILM_ROWS.to_f32()
+        let j = (z / 0.002).to_u64()
+        let fz = z / 0.002 - j.to_f32()
+        for c in 0u32..FILM_COLS {
+            let x = FILM_WIDE * (c.to_f32() + 0.5) / FILM_COLS.to_f32()
+            let i = (x / 0.002).to_u64()
+            let fx = x / 0.002 - i.to_f32()
+            let k = j * nx + i
+            let h = mix(mix(thick[k], thick[k + 1u64], fx), mix(thick[k + nx], thick[k + nx + 1u64], fx), fz)
+            let a = byte(cover(h, x, z))
+            raw.push(a); raw.push(a); raw.push(a); raw.push(255u8)
+        }
+    }
+    let veil = g.image(FILM_COLS, FILM_ROWS, raw.view_of())?
+    let film = bloodshot.Mesh3D {}
+    // Rows of the picture run from the wall to the front edge.
+    for (u, w) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] { film.vertex(v(FILM_X + FILM_WIDE * u, 0.00012, FILM_Z + FILM_DEEP * w), v(0.0, 1.0, 0.0), u, 1.0 - w) }
+    film.triangle(0u64, 2u64, 1u64)
+    film.triangle(1u64, 2u64, 3u64)
+    let crumbs = bloodshot.SphereCloud3D {}
+    for i in 0u32..110000u32 {
+        let x = mix(-0.90, -0.04, dice(i, 21u32))
+        let z = mix(-0.20, 0.288, dice(i, 22u32))
+        let h = drift(n, x, z)
+        // Most lie where the flour thins out, a few anywhere.
+        let crowd = ramp(0.46, 0.80, 0.6 * grit(4u32, x / 0.021, z / 0.021) + 0.4 * grit(5u32, x / 0.0062, z / 0.0062))
+        if dice(i, 23u32) > 0.015 + crowd * ramp(-0.0016, -0.0002, h) * (1.0 - 0.80 * ramp(0.0003, 0.0022, h)) { continue }
+        let size = mix(0.00010, 0.00150, std.f32.pow(dice(i, 24u32), 15.0))
+        let lumps: u32 = if size < 0.00030 { 1 } else { 6 }
+        for l in 0u32..lumps {
+            let q = i * 8u32 + l
+            let off = if lumps == 1u32 { grey(0.0) } else { any_direction(q, 25u32).mul(size * (0.30 + 0.42 * dice(q, 26u32))) }
+            crumbs.push_droplet(bloodshot.Droplet {
+                position: v(x, std.f32.max(h, 0.0001) + 0.12 * size, z).add(off), radius: if lumps == 1u32 { size } else { size * (0.40 + 0.34 * dice(q, 27u32)) }
+                stretch: 0.62 + 0.36 * dice(q, 28u32), axis: .Some(any_direction(q, 29u32)), tint: v(1.0, 1.0, 1.0)
+            })
+        }
+    }
+    Leavings { film: g.add(move film), veil, crumbs }
+}
+
+priv fn draw_leavings(mut s: bloodshot.Scene3D, d: Leavings, flour: bloodshot.Material3D) {
+    s.instance(d.film, bloodshot.Transform3D {}, bloodshot.Material3D { alpha_map: d.veil, ..flour.clone() })
+    s.sphere_cloud(d.crumbs.clone(), bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.93, 0.92, 0.885), roughness: 0.95, specular_weight: 0.3 })
+}
+
+// ---- round where a model has corners ----
+
+/// The corners of a mesh by place: whether the surface is smooth there, and which way it faces.
+priv struct Corners { group: Vec<u64>, sum: Vec<bloodshot.V3>, first: Vec<bloodshot.V3>, hard: Vec<bool> }
+
+/// Millionths of a metre from one metre below zero.
+@inline
+priv fn micron(x: f32) -> u64 { ((x + 1.0) * 1000000.0 + 0.5).to_u64() }
+
+priv fn corners_of(m: bloodshot.Mesh3D) -> Corners {
+    let out = Corners { group: [], sum: [], first: [], hard: [] }
+    let seen: Map<u64, u64> = Map.with_capacity(m.positions.len())
+    for i in 0u64..m.positions.len() {
+        let p = m.positions[i]
+        let key = micron(p.x) << 42u64 | micron(p.y) << 21u64 | micron(p.z)
+        let n = m.normals[i]
+        if seen.get_cloned(key) is .Some(g) {
+            out.sum[g] = out.sum[g].add(n)
+            if out.first[g].dot(n) < 0.90 { out.hard[g] = true }
+            out.group.push(g)
+        } else {
+            let g = out.sum.len()
+            seen.insert(key, g)
+            out.sum.push(n)
+            out.first.push(n)
+            out.hard.push(false)
+            out.group.push(g)
+        }
+    }
+    out
+}
+
+/// `m` four times finer, each edge bowed out between the surfaces at its two ends. Cut edges stay straight.
+priv fn bowed(m: bloodshot.Mesh3D) -> bloodshot.Mesh3D {
+    let c = corners_of(m)
+    let out = bloodshot.Mesh3D {}
+    for i in 0u64..m.positions.len() { out.vertex(m.positions[i], m.normals[i], m.uvs[i].u, m.uvs[i].v) }
+    let mids: Map<u64, u64> = Map.with_capacity(m.indices.len())
+    for t in 0u64..m.indices.len() / 3u64 {
+        let at: [u64; 3] = [m.indices[t * 3u64].to_u64(), m.indices[t * 3u64 + 1u64].to_u64(), m.indices[t * 3u64 + 2u64].to_u64()]
+        let half: [u64; 3] = [0u64, 0u64, 0u64]
+        for k in 0u64..3u64 {
+            let a = std.num.min(at[k], at[(k + 1u64) % 3u64])
+            let b = std.num.max(at[k], at[(k + 1u64) % 3u64])
+            let key = a << 32u64 | b
+            if mids.get_cloned(key) is .Some(id) { half[k] = id } else {
+                let (ga, gb) = (c.group[a], c.group[b])
+                let mid = m.positions[a].add(m.positions[b]).mul(0.5)
+                if !c.hard[ga] && !c.hard[gb] {
+                    let (na, nb) = (c.sum[ga].unit(), c.sum[gb].unit())
+                    let pull = na.mul(mid.sub(m.positions[a]).dot(na)).add(nb.mul(mid.sub(m.positions[b]).dot(nb)))
+                    mid = mid.sub(pull.mul(0.5 * 0.75))
+                }
+                half[k] = out.positions.len()
+                out.vertex(mid, m.normals[a].add(m.normals[b]).unit(), 0.5 * (m.uvs[a].u + m.uvs[b].u), 0.5 * (m.uvs[a].v + m.uvs[b].v))
+                mids.insert(key, half[k])
+            }
+        }
+        out.triangle(at[0], half[0], half[2])
+        out.triangle(half[0], at[1], half[1])
+        out.triangle(half[2], half[1], at[2])
+        out.triangle(half[0], half[1], half[2])
+    }
+    out
+}
+
+/// A model with round strands, `levels` times finer than its file.
+priv fn rounded(mut g: bloodshot.Geometry3D, move p: Prop, levels: u32) -> Prop {
+    for piece in mut p.parts {
+        let at = piece.part.mesh.index.to_u64() * 4u64
+        let (first, count, from, corners) = (g.spans[at].to_u64(), g.spans[at + 1u64].to_u64(), g.spans[at + 2u64].to_u64(), g.spans[at + 3u64].to_u64())
+        let m = bloodshot.Mesh3D {}
+        for q in first..first + count {
+            let k = q * 8u64
+            m.vertex(v(g.vertices[k], g.vertices[k + 1u64], g.vertices[k + 2u64]), v(g.vertices[k + 3u64], g.vertices[k + 4u64], g.vertices[k + 5u64]), g.vertices[k + 6u64], g.vertices[k + 7u64])
+        }
+        for q in from..from + corners { m.indices.push(g.indices[q]) }
+        for _ in 0u32..levels { m = bowed(m) }
+        piece.part.mesh = g.add(move m)
+    }
+    p
+}

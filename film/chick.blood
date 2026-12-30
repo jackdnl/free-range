@@ -1,0 +1,318 @@
+/// The chick. Its own space: the middle of the head is the origin, +Y is up, the beak points along +Z.
+/// All lengths in metres; a day-old chick's head is about 27 mm wide without the down.
+namespace bloodshot.free_range
+
+priv const EYE_AT: bloodshot.V3 = bloodshot.V3 { x: 0.0093, y: 0.0016, z: 0.0056 }
+priv const EYE_SIZE: f32 = 0.0032
+priv const BEAK_AT: bloodshot.V3 = bloodshot.V3 { x: 0.0, y: -0.0022, z: 0.0112 }
+priv const NECK: bloodshot.V3 = bloodshot.V3 { x: 0.0, y: -0.0120, z: -0.0030 }
+
+@derive(Copy)
+priv enum Part { Head, Body }
+
+@derive(Copy)
+priv struct Flesh { part: Part }
+
+priv fn blob(p: bloodshot.V3, at: bloodshot.V3, size: bloodshot.V3) -> f32 {
+    let q = p.sub(at)
+    let k = v(q.x / size.x, q.y / size.y, q.z / size.z).length()
+    (k - 1.0) * std.f32.min(size.x, std.f32.min(size.y, size.z))
+}
+
+impl bloodshot.SdfField for Flesh {
+    fn dist(f: Flesh, p: bloodshot.V3) -> f32 {
+        let s = v(std.f32.abs(p.x), p.y, p.z)
+        match f.part {
+            .Head => {
+                let d = blob(s, v(0.0, 0.0014, -0.0012), v(0.0116, 0.0112, 0.0126))
+                d = bloodshot.sdf_smin_quad(d, blob(s, v(0.0058, -0.0034, 0.0030), v(0.0062, 0.0058, 0.0066)), 0.0045)
+                d = bloodshot.sdf_smin_quad(d, blob(s, v(0.0, -0.0022, 0.0088), v(0.0040, 0.0034, 0.0042)), 0.0040)
+                d = bloodshot.sdf_smin_quad(d, blob(s, v(0.0, -0.0098, -0.0030), v(0.0088, 0.0070, 0.0088)), 0.0050)
+                bloodshot.sdf_smax_quad(d, -(s.sub(EYE_AT).length() - EYE_SIZE * 1.08), 0.0011)
+            }
+            .Body => {
+                let d = blob(s, v(0.0, -0.0290, -0.0030), v(0.0176, 0.0180, 0.0182))
+                bloodshot.sdf_smin_quad(d, blob(s, v(0.0, -0.0140, -0.0030), v(0.0092, 0.0090, 0.0092)), 0.0070)
+            }
+        }
+    }
+}
+
+priv fn flesh_mesh(part: Part) -> bloodshot.Mesh3D fails { bloodshot.Error } {
+    let (lo, hi) = match part { .Head => (v(-0.018, -0.022, -0.020), v(0.018, 0.018, 0.018)), .Body => (v(-0.024, -0.052, -0.026), v(0.024, -0.002, 0.022)) }
+    bloodshot.sdf_mesh_field(Flesh { part }, bloodshot.SdfGrid { min: lo, max: hi, nx: 72u32, ny: 72u32, nz: 72u32 })?.mesh
+}
+
+priv fn flesh_normal(part: Part, p: bloodshot.V3) -> bloodshot.V3 {
+    let e: f32 = 0.0002
+    let f = Flesh { part }
+    v(f.dist(p.add(v(e, 0.0, 0.0))) - f.dist(p.sub(v(e, 0.0, 0.0))),
+      f.dist(p.add(v(0.0, e, 0.0))) - f.dist(p.sub(v(0.0, e, 0.0))),
+      f.dist(p.add(v(0.0, 0.0, e))) - f.dist(p.sub(v(0.0, 0.0, e)))).unit()
+}
+
+/// How long the down is at `p`, in metres, and how flat it lies (0 stands up, 1 lies down).
+priv fn down_at(part: Part, p: bloodshot.V3) -> (f32, f32) {
+    match part {
+        .Head => {
+            let s = v(std.f32.abs(p.x), p.y, p.z)
+            let eye = s.sub(EYE_AT).length() - EYE_SIZE
+            let beak = s.sub(v(0.0, -0.0022, 0.0118)).length() - 0.0030
+            let near = std.f32.min(soft(0.0002, 0.0050, eye), soft(0.0002, 0.0060, beak))
+            let long = mix(0.0015, 0.0062, near) * (1.0 + 0.18 * soft(0.002, 0.012, p.y)) * (1.0 + 0.25 * soft(0.0, -0.012, p.y))
+            (long, mix(0.86, 0.40, near))
+        }
+        // Down in the shell there is no room for it; at the rim it spills out.
+        .Body => (mix(0.0014, 0.0078, soft(-0.0205, -0.0150, p.y)), mix(0.80, 0.22, soft(-0.0205, -0.0150, p.y)))
+    }
+}
+
+/// How the down is laid. Tufts of strands lean together into wisps, which leaves shadow between them.
+@derive(Copy)
+priv struct Fluff {
+    tufts: u32 = 7500, strands: u32 = 16, radius: f32 = 0.0000220, clump: f32 = 0.60
+    /// How far tufts lean towards the wisp they belong to, and how many wisps there are.
+    gather: f32 = 0.68, wisps: u32 = 750
+}
+
+/// An evenly spread place on a mesh, number `i` of `n`.
+priv fn follicle(skin: bloodshot.Mesh3D, sum: [f32], seed: u32, i: u32, n: u32) -> bloodshot.V3 {
+    let want = (i.to_f32() + dice(seed, i)) / n.to_f32() * sum[sum.len - 1u64]
+    let lo: u64 = 0
+    let hi = sum.len - 1u64
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if sum[mid] < want { lo = mid + 1u64 } else { hi = mid }
+    }
+    let r1 = std.f32.sqrt(dice(seed + 1u32, i))
+    let r2 = dice(seed + 2u32, i)
+    let a = skin.positions[skin.indices[lo * 3u64].to_u64()]
+    let b = skin.positions[skin.indices[lo * 3u64 + 1u64].to_u64()]
+    let c = skin.positions[skin.indices[lo * 3u64 + 2u64].to_u64()]
+    a.mul(1.0 - r1).add(b.mul(r1 * (1.0 - r2))).add(c.mul(r1 * r2))
+}
+
+/// Which way the down grows at `p` before anything disturbs it: away from the beak, back over the head and down the neck.
+priv fn growth(part: Part, p: bloodshot.V3, n: bloodshot.V3, flat: f32) -> bloodshot.V3 {
+    let away = p.sub(v(0.0, -0.0020, 0.0125)).unit()
+    let back = away.mul(0.9).add(v(0.0, -0.45, -0.35))
+    let lay = back.sub(n.mul(back.dot(n))).unit()
+    let _ = part
+    n.mul(1.0 - 0.45 * flat).add(lay.mul(flat)).unit()
+}
+
+/// Fluff grown on a mesh.
+priv fn down_coat(mut g: bloodshot.Geometry3D, skin: bloodshot.Mesh3D, part: Part, k: Fluff, seed: u32) -> bloodshot.MeshId fails { bloodshot.Error } {
+    let sum: Vec<f32> = []
+    let total = 0.0f32
+    for i in 0u64..skin.indices.len() / 3u64 {
+        let a = skin.positions[skin.indices[i * 3u64].to_u64()]
+        total += skin.positions[skin.indices[i * 3u64 + 1u64].to_u64()].sub(a).cross(skin.positions[skin.indices[i * 3u64 + 2u64].to_u64()].sub(a)).length()
+        sum.push(total)
+    }
+    // Every wisp: where it grows and where its point hangs.
+    let roots: Vec<bloodshot.V3> = []
+    let points: Vec<bloodshot.V3> = []
+    for i in 0u32..k.wisps {
+        let p = follicle(skin, sum.view_of(), seed + 50u32, i, k.wisps)
+        let n = flesh_normal(part, p)
+        let (long, flat) = down_at(part, p)
+        let d = growth(part, p, n, flat * 0.9).add(any_direction(seed + 60u32, i).mul(0.42)).unit()
+        roots.push(p)
+        points.push(p.add(d.mul(long * (0.80 + 0.45 * dice(seed + 61u32, i)))).add(v(0.0, -0.10 * long, 0.0)))
+    }
+    let coat = bloodshot.Groom3D { breakup: 0.55, strand_dye: true }
+    // Round the eyes and the beak the down is short, so it has to stand closer to cover the skin.
+    let more = if part is .Head { k.tufts * 3u32 } else { 0u32 }
+    for i in 0u32..k.tufts + more {
+        let p = if i < k.tufts { follicle(skin, sum.view_of(), seed, i, k.tufts) } else { follicle(skin, sum.view_of(), seed + 90u32, i - k.tufts, more) }
+        let n = flesh_normal(part, p)
+        let s = v(std.f32.abs(p.x), p.y, p.z)
+        if part is .Head && s.sub(EYE_AT).length() < EYE_SIZE * 1.10 { continue }
+        if part is .Body && p.y < -0.0235 { continue }
+        let (long, flat) = down_at(part, p)
+        if i >= k.tufts && long > 0.0040 { continue }
+        let near: u64 = 0
+        let best = 1.0e9f32
+        for w in 0u64..roots.len() {
+            let q = roots[w].sub(p)
+            let far = q.dot(q)
+            if far < best {
+                best = far
+                near = w
+            }
+        }
+        let len = long * (0.70 + 0.60 * dice(seed + 6u32, i))
+        let d0 = growth(part, p, n, flat).add(any_direction(seed + 3u32, i).mul(0.22)).unit()
+        let d1 = d0.add(any_direction(seed + 4u32, i).mul(0.30)).add(v(0.0, -0.10, 0.0)).unit()
+        let pull = k.gather * (0.6 + 0.6 * dice(seed + 7u32, i)) * soft(0.0008, 0.0030, long)
+        let own = p.add(d0.mul(len * 0.45)).add(d1.mul(len * 0.50))
+        let hang = points[near].add(any_direction(seed + 8u32, i).mul(0.00042))
+        let tip = own.lerp(hang, std.f32.min(pull, 1.0))
+        let mid = p.add(d0.mul(len * 0.36)).lerp(roots[near].lerp(points[near], 0.45), std.f32.min(pull, 1.0) * 0.45)
+        let high = mid.lerp(tip, 0.55).add(d0.mul(len * 0.05))
+        let (e1, e2) = across(d0)
+        let fan = 0.00026 + 0.045 * len
+        let knots = [
+            bloodshot.HairKnot3D { center: p.sub(n.mul(0.0002)), side_n: e1.mul(fan * 0.8), side_b: e2.mul(fan * 0.8), v: 0.0 }
+            bloodshot.HairKnot3D { center: mid, side_n: e1.mul(fan * 1.3), side_b: e2.mul(fan * 1.3), v: 0.36 }
+            bloodshot.HairKnot3D { center: high, side_n: e1.mul(fan * 1.15), side_b: e2.mul(fan * 1.15), v: 0.72 }
+            bloodshot.HairKnot3D { center: tip, side_n: e1.mul(fan * 0.75), side_b: e2.mul(fan * 0.75), v: 1.0 }
+        ]
+        coat.guide(bloodshot.HairGuide3D { seed: seed * 7919u32 + i, count: k.strands, radius: k.radius, clump: k.clump, frizz: 0.20, flyaways: 0.10, taper: 0.60, trim: 0.18 }, knots, knots)?
+    }
+    g.groom(move coat)?
+}
+
+/// The colour of a strand from its root (bottom row) to its tip; every column is another strand.
+priv fn down_dye(mut g: bloodshot.Geometry3D) -> bloodshot.Map3D fails { bloodshot.Error } {
+    let w: u32 = 64
+    let h: u32 = 64
+    let raw = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    for row in 0u32..h {
+        let t = 1.0 - (row.to_f32() + 0.5) / h.to_f32()
+        for col in 0u32..w {
+            let pale = dice(71u32, col)
+            let root = v(0.84, 0.35, 0.050)
+            let shaft = v(1.0, 0.585, 0.105)
+            let end = v(1.0, 0.79, 0.36)
+            let c = root.lerp(shaft, soft(0.0, 0.34, t + 0.10 * pale)).lerp(end, soft(0.30, 1.0, t + 0.25 * (pale - 0.4)))
+            raw.push(ink(c.x))
+            raw.push(ink(c.y))
+            raw.push(ink(c.z))
+            raw.push(255u8)
+        }
+    }
+    g.image(w, h, raw.view_of())?
+}
+
+/// The horn of the beak: `t` runs from the face to the tip, `r` once around, over the horn and back along the flat inside.
+priv fn horn_at(b: Horn, t: f32, r: f32) -> bloodshot.V3 {
+    let w = b.wide * std.f32.pow(std.f32.max(1.0 - t, 0.0), 0.72) * (1.0 - 0.18 * t)
+    let h = b.tall * std.f32.pow(std.f32.max(1.0 - t * t, 0.0), 0.62)
+    let bend = -0.00125 * t * t * t
+    if r <= std.f32.PI { v(w * std.f32.cos(r), b.up * h * std.f32.pow(std.f32.max(std.f32.sin(r), 0.0), 0.86) + bend, t * b.long) }
+    else { v(-w * std.f32.cos(r - std.f32.PI), bend + b.up * 0.00012, t * b.long) }
+}
+
+/// Half of the beak. `up` is 1 for the top half, -1 for the lower.
+@derive(Copy)
+priv struct Horn { up: f32, long: f32, wide: f32, tall: f32 }
+
+priv fn beak_half(b: Horn) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let nt: u32 = 40
+    let nr: u32 = 32
+    for i in 0u32..=nt {
+        let t = i.to_f32() / nt.to_f32() * 0.998
+        for j in 0u32..=nr {
+            let r = TAU * j.to_f32() / nr.to_f32()
+            let e: f32 = 0.004
+            let dt = horn_at(b, std.f32.min(t + e, 0.999), r).sub(horn_at(b, std.f32.max(t - e, 0.0), r))
+            let dr = horn_at(b, t, std.f32.min(r + e, TAU)).sub(horn_at(b, t, std.f32.max(r - e, 0.0)))
+            let n = dt.cross(dr).unit().mul(-b.up)
+            m.vertex(horn_at(b, t, r), if n.length() > 0.5 { n } else { v(0.0, b.up, 0.0) }, r / TAU, t)
+        }
+    }
+    let row = nr.to_u64() + 1u64
+    for i in 0u64..nt.to_u64() {
+        for j in 0u64..nr.to_u64() {
+            let p = i * row + j
+            if b.up > 0.0 {
+                m.triangle(p, p + 1u64, p + row)
+                m.triangle(p + 1u64, p + row + 1u64, p + row)
+            } else {
+                m.triangle(p, p + row, p + 1u64)
+                m.triangle(p + 1u64, p + row, p + row + 1u64)
+            }
+        }
+    }
+    m
+}
+
+/// A bowl of thin skin that closes over the eye.
+priv fn lid_mesh() -> bloodshot.Mesh3D {
+    let pts: Vec<bloodshot.Profile3D> = []
+    for i in 0u32..=24u32 {
+        let a = 0.5 * std.f32.PI * i.to_f32() / 24.0
+        pts.push(bloodshot.profile3d(std.f32.sin(a), std.f32.cos(a)))
+    }
+    for i in 0u32..=24u32 {
+        let a = 0.5 * std.f32.PI * (24u32 - i).to_f32() / 24.0
+        pts.push(bloodshot.profile3d(0.955 * std.f32.sin(a), 0.955 * std.f32.cos(a) - 0.045 * std.f32.sin(a)))
+    }
+    bloodshot.Mesh3D.lathe(pts.view_of(), 48)
+}
+
+@derive(Copy)
+priv struct Chick {
+    head: bloodshot.MeshId, body: bloodshot.MeshId, head_down: bloodshot.MeshId, body_down: bloodshot.MeshId
+    top: bloodshot.MeshId, jaw: bloodshot.MeshId, ball: bloodshot.MeshId, lid: bloodshot.MeshId, dye: bloodshot.Map3D
+}
+
+/// What the chick is doing. Angles in radians.
+@derive(Copy)
+priv struct Mood {
+    turn: f32 = 0.0, nod: f32 = 0.0, tilt: f32 = 0.0
+    /// 0 shut, 1 a full peep.
+    peep: f32 = 0.0
+    /// 0 open, 1 shut.
+    blink: f32 = 0.0
+}
+
+priv fn build_chick(mut g: bloodshot.Geometry3D) -> Chick fails { bloodshot.Error } {
+    let head = flesh_mesh(.Head)?
+    let body = flesh_mesh(.Body)?
+    Chick {
+        head_down: down_coat(mut g, head, .Head, Fluff {}, 11u32)?
+        body_down: down_coat(mut g, body, .Body, Fluff {}, 29u32)?
+        head: g.add(move head), body: g.add(move body)
+        top: g.add(beak_half(Horn { up: 1.0, long: 0.0080, wide: 0.00345, tall: 0.00265 })), jaw: g.add(beak_half(Horn { up: -1.0, long: 0.0067, wide: 0.00300, tall: 0.00140 }))
+        ball: g.add(bloodshot.Mesh3D.sphere(1.0, 5)), lid: g.add(lid_mesh()), dye: down_dye(mut g)?
+    }
+}
+
+/// Head pose for a mood: it turns on the neck, not on its own middle.
+priv fn head_pose(at: bloodshot.Transform3D, m: Mood) -> bloodshot.Transform3D {
+    let turn = spin(v(0.0, 1.0, 0.0), m.turn).compose(spin(v(1.0, 0.0, 0.0), m.nod)).compose(spin(v(0.0, 0.0, 1.0), m.tilt))
+    at.compose(placed(NECK.sub(turn.vector(NECK)), turn))
+}
+
+/// `whole` is false while only the head has room to show.
+priv fn draw_chick(mut s: bloodshot.Scene3D, c: Chick, at: bloodshot.Transform3D, m: Mood, whole: bool) {
+    let skin = bloodshot.Material3D { albedo: v(0.66, 0.40, 0.13), roughness: 0.9, specular_weight: 0.2 }
+    let fluff = bloodshot.Material3D {
+        hair: .Some(bloodshot.HairPigment { tint: v(1.0, 1.0, 1.0), melanin_random: 0.22, roughness_random: 0.25, dual_scattering: true }), albedo_map: c.dye, roughness: 0.56, anisotropy: 0.50
+    }
+    let horn = bloodshot.Material3D { albedo: v(0.90, 0.46, 0.15), roughness: 0.34, subsurface_radius: v(0.0011, 0.00045, 0.0002), specular_weight: 0.9 }
+    let wet = bloodshot.Material3D { albedo: v(0.010, 0.006, 0.005), roughness: 0.05, clearcoat: 1.0, coat_roughness: 0.02 }
+    let lid = bloodshot.Material3D { albedo: v(0.82, 0.55, 0.19), roughness: 0.60, subsurface_radius: v(0.0008, 0.0004, 0.0002) }
+    let head = head_pose(at, m)
+    if whole {
+        s.instance(c.body, at.compose(bloodshot.Transform3D.at(v(0.0, -0.0040, -0.0004)).scaled(0.86, 0.86, 0.86)), skin.clone())
+        s.instance(c.body_down, at, fluff.clone())
+    }
+    s.instance(c.head, head, skin)
+    s.instance(c.head_down, head, fluff)
+    let hinge = head.compose(placed(BEAK_AT, spin(v(1.0, 0.0, 0.0), 0.16)))
+    s.instance(c.top, hinge.compose(spin(v(1.0, 0.0, 0.0), -0.20 * m.peep)), horn)
+    s.instance(c.jaw, hinge.compose(placed(v(0.0, -0.0002, 0.0002), spin(v(1.0, 0.0, 0.0), 0.62 * m.peep))), horn)
+    // The egg tooth: the chip of lime it broke the shell with.
+    s.instance(c.ball, hinge.compose(spin(v(1.0, 0.0, 0.0), -0.20 * m.peep)).compose(bloodshot.Transform3D.at(v(0.0, 0.00125, 0.0054)).scaled(0.00042, 0.00038, 0.00055)),
+        bloodshot.Material3D { albedo: v(0.90, 0.86, 0.78), roughness: 0.4 })
+    for side in [-1.0f32, 1.0] {
+        let e = v(EYE_AT.x * side, EYE_AT.y, EYE_AT.z)
+        s.instance(c.ball, head.compose(bloodshot.Transform3D.at(e).scaled(EYE_SIZE, EYE_SIZE, EYE_SIZE)), wet)
+        s.instance(c.ball, hinge.compose(bloodshot.Transform3D.at(v(0.00175 * side, 0.00125, 0.0014)).scaled(0.00028, 0.00020, 0.00052)), bloodshot.Material3D { albedo: v(0.10, 0.03, 0.02), roughness: 0.8 })
+        // Two lids. Birds close the lower one most of the way.
+        let out = v(e.x, 0.0, e.z).unit()
+        let k = EYE_SIZE * 1.045
+        for w in [1.0f32, -1.0] {
+            let open = if w > 0.0 { 146.0 } else { 138.0 }
+            let shut = if w > 0.0 { 78.0 } else { 102.0 }
+            let t = mix(open, shut, m.blink) * DEG
+            let pole = out.mul(std.f32.cos(t)).add(v(0.0, w * std.f32.sin(t), 0.0))
+            s.instance(c.lid, head.compose(bloodshot.Transform3D.align_y(e, pole).scaled(k, k, k)), lid)
+        }
+    }
+}

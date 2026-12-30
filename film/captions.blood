@@ -1,0 +1,84 @@
+/// What the film says in writing: the day, the time, and how many eggs are left.
+namespace bloodshot.free_range
+
+priv const TYPE_FACE: u8 = 40
+priv const TYPE_BIG: f32 = 30.0
+priv const TYPE_SMALL: f32 = 24.0
+/// Characters a second.
+priv const TYPE_SPEED: f32 = 16.0
+
+/// Caption `i`: its shot, when it starts and ends in it, and its two lines. A cut takes it away at any time.
+priv fn caption(i: u32) -> (Take, f32, f32, str, str) {
+    if i == 0u32 { (.Victims, 0.80, 4.45, "SUNDAY, 07:58", "Eggs remaining: 1") }
+    else if i == 1u32 { (.Hatch, 8.15, 12.0, "SUNDAY, 08:00", "Eggs remaining: 0") }
+    else { (.Tray, 0.10, 4.00, "MONDAY, 07:58", "Eggs remaining: 30") }
+}
+
+/// Where every letter of every line stands, measured once.
+priv struct Typist { edges: Vec<Vec<f32>> }
+
+priv fn build_typist() -> Typist needs { bloodshot.TextHost } {
+    let _ = bloodshot.register_font_face("/System/Library/Fonts/Supplemental/AmericanTypewriter.ttc", "AmericanTypewriter-Semibold", TYPE_FACE)
+    let edges: Vec<Vec<f32>> = []
+    for i in 0u32..3u32 {
+        let (_, _, _, big, small) = caption(i)
+        edges.push(bloodshot.exact_char_offsets(big, TYPE_BIG, TYPE_FACE))
+        edges.push(bloodshot.exact_char_offsets(small, TYPE_SMALL, TYPE_FACE))
+    }
+    Typist { edges: move edges }
+}
+
+/// A line as far as it has been typed after `s` seconds.
+priv fn typed(mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, key: str, line: str, edges: [f32], at: (f32, f32), size: f32, s: f32, fade: f32) {
+    let flush: [f32; 2] = [0.0, 0.0]
+    for k in 0u64..line.len {
+        let age = s - k.to_f32() / TYPE_SPEED
+        if age < 0.0 { return }
+        if line[k..k + 1u64] == " " { continue }
+        // The ribbon takes a moment to leave its ink.
+        let a = fade * std.f32.min(0.45 + 11.0 * age, 1.0)
+        let x = at.0 + edges[k] + 0.02 * size * k.to_f32()
+        for layer in 0u32..2u32 {
+            let off = if layer == 0u32 { size * 0.040 } else { 0.0 }
+            let ink = if layer == 0u32 { ui.Color.srgb(20u8, 12u8, 6u8, 0.55 * a) } else { ui.Color.srgb(250u8, 241u8, 222u8, a) }
+            bloodshot.draw_text_tracked_at(mut view, mut stage, "${key}_${k}_$layer", line[k..k + 1u64], flush, bloodshot.StyledTextSpec { x: x + off, y: at.1 + off, style: bloodshot.TypeStyle { size_pt: size, face: TYPE_FACE, ink } })
+        }
+    }
+}
+
+/// The shade at corner (i, j) of an 18 by 12 lattice.
+priv fn gloom(i: u32, j: u32, depth: f32) -> ui.Color {
+    let x = i.to_f32() / 18.0 - 0.38
+    let y = j.to_f32() / 12.0 - 0.62
+    let k = std.f32.max(1.0 - x * x / 0.385 - y * y / 0.385, 0.0)
+    ui.Color.srgb(24u8, 14u8, 6u8, depth * k * k * k)
+}
+
+/// A soft shade in the corner, so that cream letters can be read on a cream towel.
+priv fn shade(mut stage: bloodshot.Stage, depth: f32) {
+    for i in 0u32..18u32 {
+        for j in 0u32..12u32 {
+            let x0 = 460.0 * i.to_f32() / 18.0
+            let x1 = 460.0 * (i + 1u32).to_f32() / 18.0
+            let y0 = 330.0 + 210.0 * j.to_f32() / 12.0
+            let y1 = 330.0 + 210.0 * (j + 1u32).to_f32() / 12.0
+            stage.fill_quad_gradient([ui.canvas.Pt { x: x0, y: y0 }, ui.canvas.Pt { x: x1, y: y0 }, ui.canvas.Pt { x: x1, y: y1 }, ui.canvas.Pt { x: x0, y: y1 }], [gloom(i, j, depth), gloom(i + 1u32, j, depth), gloom(i + 1u32, j + 1u32, depth), gloom(i, j + 1u32, depth)])
+        }
+    }
+}
+
+priv fn draw_captions(k: Typist, t: f32, mut view: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage) {
+    let (now, _) = shot_at((t * 24.0 + 0.001).to_u32())
+    for i in 0u32..3u32 {
+        let (take, from, to, big, small) = caption(i)
+        if now.take != take { continue }
+        let s = t - shot_start(take) - from
+        let long = to - from
+        if s < 0.0 || s >= long { continue }
+        let fade = 1.0 - soft(long - 0.22, long, s)
+        let pause = big.len.to_f32() / TYPE_SPEED + 0.22
+        if i > 0u32 { shade(mut stage, 0.62 * fade * soft(0.0, 0.35, s)) }
+        typed(mut view, mut stage, "when_$i", big, k.edges[(i * 2u32).to_u64()].view_of(), (54.0, 428.0), TYPE_BIG, s, fade)
+        typed(mut view, mut stage, "left_$i", small, k.edges[(i * 2u32 + 1u32).to_u64()].view_of(), (54.8, 470.0), TYPE_SMALL, s - pause, fade)
+    }
+}

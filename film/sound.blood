@@ -1,0 +1,552 @@
+/// The soundtrack. Two public-domain orchestra recordings, a shelf of recorded knocks, creaks and crockery,
+/// and synthesis for what nobody can record: a wave of flour, a flour explosion, an eggshell a hand high.
+/// Every sound stands on the film's own clock, in seconds.
+namespace bloodshot.free_range
+
+priv const RATE: f64 = 48000.0
+
+/// The recorded sounds, by name.
+priv struct Shelf { names: Vec<str>, clips: Vec<audio.Buffer> }
+
+priv fn fill_shelf() -> Shelf needs { std.sys.Fs } fails { bloodshot.Error } {
+    let names: Vec<str> = [
+        "wood_0", "wood_1", "wood_2", "wood_3", "wood_4", "stone_0", "stone_1", "stone_2", "stone_3", "thud_0", "thud_1", "thud_2"
+        "bonk_0", "bonk_1", "creak_0", "creak_1", "squeak_0", "squeak_1", "paper_0", "paper_1", "dishes_0", "dishes_1", "dishes_2"
+        "plate_0", "plate_1", "plate_2", "crunch_0", "crunch_1", "crunch_2", "crack_0", "crack_1", "crack_2", "crack_3", "chips_0", "chips_1", "chips_2"
+        "wire_0", "wire_1", "ting", "ting_1", "click_0", "click_1", "click_2", "cannon_0", "cannon_1", "thunder", "tin", "pan", "pop_0", "pop_1"
+        "air", "key", "slam_0", "slam_1", "snow_0", "snow_1", "snow_2", "peep_0", "peep_1", "peep_2"
+        "morning", "swell", "creep", "storm", "finish", "sparrows", "thrush"
+    ]
+    let clips: Vec<audio.Buffer> = []
+    for n in names {
+        let bytes = load("assets/free_range/sound/$n.wav")?
+        clips.push(try { audio.decode_wav(bytes.view_of())? } catch { e => { fail broken("$n.wav: ${e.detail}") } })
+    }
+    Shelf { names: move names, clips: move clips }
+}
+
+priv fn Shelf.find(s: Shelf, name: str) -> u64 {
+    for i in 0u64..s.names.len() { if s.names[i] == name { return i } }
+    0u64
+}
+
+/// The mixing desk: what the microphone hears, what goes to the kitchen's own echo, and what goes to a great hall.
+priv struct Desk {
+    near: audio.sfx.Track
+    room: audio.sfx.Track
+    hall: audio.sfx.Track
+    dice: u64
+}
+
+/// How a recorded sound is played: when it lands, how loud, from where, how fast, and how much of it the kitchen answers.
+@derive(Copy)
+priv struct Cue { t: f64, db: f64, pan: f32 = 0.0, pitch: f64 = 1.0, room: f64 = -13.0 }
+
+priv fn nanos(t: f64) -> u64 { (std.f64.max(t, 0.0) * 1.0e9 + 0.5).to_u64() }
+
+priv fn loud(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
+
+priv fn hit(mut d: Desk, s: Shelf, name: str, c: Cue) {
+    let i = s.find(name)
+    d.near.sample_hit(s.clips[i], nanos(c.t), c.db, c.pan, c.pitch)
+    if c.room > -60.0 { d.room.sample_hit(s.clips[i], nanos(c.t), c.db + c.room, c.pan * 0.5, c.pitch) }
+}
+
+/// White noise in -1..1.
+priv fn hiss(mut d: Desk) -> f64 {
+    let x = d.dice
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    d.dice = x
+    (x >> 11).to_f64() / 4503599627370496.0 - 1.0
+}
+
+/// Adds one stereo sample to the near bus and `send` of it to the room.
+@inline
+priv fn put(mut d: Desk, i: u64, l: f64, r: f64, send: f64) {
+    let k = i * 2u64
+    if k + 1u64 >= d.near.samples.len() { return }
+    d.near.samples[k] += l.to_f32()
+    d.near.samples[k + 1u64] += r.to_f32()
+    d.room.samples[k] += (l * send).to_f32()
+    d.room.samples[k + 1u64] += (r * send).to_f32()
+}
+
+/// A moment of moving air: its level, the band it fills, and where it is.
+@derive(Copy)
+priv struct Gust { t: f64, db: f64, lo: f64, hi: f64, pan: f64 = 0.0 }
+
+/// Noise that follows `keys`: flour, fire and wind. `flutter` is how unsteady it is, in decibels, `rate` times a second.
+priv fn blow(mut d: Desk, keys: [Gust], flutter: f64, rate: f64, send: f64) {
+    let n = keys.len
+    let from = nanos(keys[0].t).to_f64() * 1.0e-9
+    let start = (from * RATE).to_u64()
+    let end = (keys[n - 1u64].t * RATE).to_u64()
+    let lows: [audio.CytomicSvf; 2] = [audio.CytomicSvf.new(200.0, 0.70); 2]
+    let highs: [audio.CytomicSvf; 2] = [audio.CytomicSvf.new(2000.0, 0.70); 2]
+    let k: u64 = 0
+    let gain = 0.0f64
+    let step = 0.0f64
+    let gl = 0.7f64
+    let gr = 0.7f64
+    let wave0 = 0.0f64
+    let wave1 = hiss(mut d)
+    let phase = 0.0f64
+    for i in start..end {
+        if (i - start) % 32u64 == 0u64 {
+            let t = i.to_f64() / RATE
+            while k + 2u64 < n && t > keys[k + 1u64].t { k += 1u64 }
+            let a = keys[k]
+            let b = keys[k + 1u64]
+            let u = audio.clamp_f64((t - a.t) / std.f64.max(b.t - a.t, 1.0e-6), 0.0, 1.0)
+            phase += rate * 32.0 / RATE
+            if phase >= 1.0 {
+                phase -= 1.0
+                wave0 = wave1
+                wave1 = hiss(mut d)
+            }
+            let sway = wave0 + (wave1 - wave0) * (0.5 - 0.5 * std.f64.cos(std.f64.PI * phase))
+            let want = loud(a.db + (b.db - a.db) * u + sway * flutter)
+            step = (want - gain) / 32.0
+            let lo = (a.lo * std.f64.pow(b.lo / a.lo, u)).to_f32()
+            let hi = (a.hi * std.f64.pow(b.hi / a.hi, u)).to_f32()
+            for c in 0u64..2u64 {
+                highs[c].set_params(lo, 0.70)
+                lows[c].set_params(hi, 0.70)
+            }
+            let pan = (audio.clamp_f64(a.pan + (b.pan - a.pan) * u, -1.0, 1.0) + 1.0) * std.f64.PI * 0.25
+            gl = std.f64.cos(pan)
+            gr = std.f64.sin(pan)
+        }
+        gain += step
+        let mid = hiss(mut d) * 0.75
+        let side = hiss(mut d) * 0.45
+        let (_, hl) = highs[0].step_lp_hp((mid + side).to_f32())
+        let (_, hr) = highs[1].step_lp_hp((mid - side).to_f32())
+        let (l, _) = lows[0].step_lp_hp(hl)
+        let (r, _) = lows[1].step_lp_hp(hr)
+        put(mut d, i, l.to_f64() * gain * gl, r.to_f64() * gain * gr, send)
+    }
+}
+
+/// A struck solid: `parts` are (frequency, level in decibels, seconds to fall by 60 dB).
+priv fn strike(mut d: Desk, t: f64, parts: [(f64, f64, f64)], db: f64, pan: f64, rise: f64, send: f64) {
+    let start = (t * RATE).to_u64()
+    let long = 0.0f64
+    for p in parts { long = std.f64.max(long, p.2) }
+    let n = ((long * 1.05 + rise) * RATE).to_u64()
+    let a = (pan + 1.0) * std.f64.PI * 0.25
+    let g = loud(db)
+    for i in 0u64..n {
+        let s = i.to_f64() / RATE
+        let x = 0.0f64
+        for p in parts { x += loud(p.1) * std.f64.sin(std.f64.TAU * p.0 * s) * std.f64.exp(-6.9078 * s / p.2) }
+        let up = std.f64.min(s / rise, 1.0)
+        put(mut d, start + i, x * g * up * std.f64.cos(a), x * g * up * std.f64.sin(a), send)
+    }
+}
+
+/// An eggshell on something hard: four short glassy partials.
+priv fn tick(mut d: Desk, t: f64, hz: f64, db: f64, pan: f64) {
+    strike(mut d, t, [(hz, 0.0, 0.016), (hz * 1.42, -2.5, 0.012), (hz * 2.03, -6.0, 0.009), (hz * 2.81, -10.0, 0.006)], db, pan, 0.00012, 0.30)
+}
+
+priv fn woods(n: u32) -> str { let k = n % 5u32
+    "wood_$k" }
+
+/// The egg on the counter: a hollow knock with a shell on it. `n` picks the knock, odd steps sit a little higher.
+priv fn tok(mut d: Desk, s: Shelf, t: f64, db: f64, pan: f64, n: u32) {
+    let p = (1.0 + 0.045 * jolt(n, 71u32)).to_f64() * (if n % 2u32 == 0u32 { 1.0 } else { 1.13 })
+    hit(mut d, s, woods(n), Cue { t, db: db - 1.0, pan: pan.to_f32(), pitch: 1.62 * p, room: -11.0 })
+    hit(mut d, s, if n % 3u32 == 0u32 { "stone_0" } else { "stone_1" }, Cue { t, db: db - 12.0, pan: pan.to_f32(), pitch: 0.92 * p, room: -15.0 })
+    tick(mut d, t, 3250.0 * p, db - 10.0, pan)
+}
+
+/// The same egg in its cardboard cup, or knocking from inside a box.
+priv fn muffled(mut d: Desk, s: Shelf, t: f64, db: f64, pan: f64, n: u32) {
+    let p = (1.0 + 0.06 * jolt(n, 72u32)).to_f64()
+    hit(mut d, s, woods(n), Cue { t, db: db - 1.0, pan: pan.to_f32(), pitch: 0.95 * p, room: -14.0 })
+    hit(mut d, s, "thud_2", Cue { t, db: db - 9.0, pan: pan.to_f32(), pitch: 1.75 * p, room: -16.0 })
+    tick(mut d, t, 2300.0 * p, db - 21.0, pan)
+}
+
+/// A nervous rattle of shell between `from` and `to`, about `rate` knocks a second, swelling from `a` to `b` decibels.
+priv fn chatter(mut d: Desk, s: Shelf, from: f64, to: f64, rate: f64, a: f64, b: f64, pan: f64, seed: u32, boxed: bool) {
+    let t = from
+    let k: u32 = 0
+    while t < to {
+        let u = (t - from) / (to - from)
+        let db = a + (b - a) * u + 3.5 * jolt(seed, k * 3u32).to_f64()
+        let where = pan + 0.10 * jolt(seed, k * 3u32 + 1u32).to_f64()
+        if boxed { muffled(mut d, s, t, db, where, seed + k) }
+        else {
+            let p = 1.0 + 0.10 * jolt(seed, k * 3u32 + 1u32).to_f64()
+            hit(mut d, s, woods(seed + k), Cue { t, db: db - 2.0, pan: where.to_f32(), pitch: 1.9 * p, room: -14.0 })
+            tick(mut d, t, 3600.0 * p, db - 8.0, where)
+        }
+        t += (0.72 + 0.56 * dice(seed, k * 3u32 + 2u32).to_f64()) / rate
+        k += 1u32
+    }
+}
+
+/// Bits of shell and grit falling about: `count` of them after `t`, thinning out over `long` seconds.
+priv fn patter(mut d: Desk, t: f64, long: f64, count: u32, db: f64, pan: f64, wide: f64, seed: u32) {
+    for k in 0u32..count {
+        let u = dice(seed, k * 4u32).to_f64()
+        let at = t + long * u * u
+        let hz = 2600.0 + 5200.0 * dice(seed, k * 4u32 + 1u32).to_f64()
+        tick(mut d, at, hz, db - 14.0 * u - 9.0 * dice(seed, k * 4u32 + 2u32).to_f64(), pan + wide * jolt(seed, k * 4u32 + 3u32).to_f64())
+    }
+}
+
+/// A blow so low that it is felt: a falling tone from `f0` to `f1`, bent by `drive`.
+priv fn boom(mut d: Desk, t: f64, f0: f64, f1: f64, fall: f64, long: f64, db: f64, rise: f64, drive: f64) {
+    let start = (t * RATE).to_u64()
+    let phase = 0.0f64
+    let g = loud(db)
+    let bend = 1.0 / std.f64.tanh(drive)
+    for i in 0u64..(long * RATE).to_u64() {
+        let s = i.to_f64() / RATE
+        phase += std.f64.TAU * (f1 + (f0 - f1) * std.f64.exp(-s / fall)) / RATE
+        let env = std.f64.min(s / rise, 1.0) * std.f64.exp(-4.6 * s / long) * std.f64.min((long - s) / 0.05, 1.0)
+        let x = std.f64.tanh(std.f64.sin(phase) * drive * (0.35 + 0.65 * env)) * bend * env * g
+        put(mut d, start + i, x * 0.7071, x * 0.7071, 0.10)
+    }
+}
+
+/// Part of a recording between film seconds `from` and `to`, starting `src` seconds into the clip.
+/// `keys` are (film second, level in decibels, speed).
+priv fn play(mut d: Desk, s: Shelf, name: str, from: f64, to: f64, src: f64, keys: [(f64, f64, f64)], hall: f64) {
+    let c = s.find(name)
+    let frames = s.clips[c].frames()
+    let at = src * RATE
+    let k: u64 = 0
+    for i in (from * RATE).to_u64()..(to * RATE).to_u64() {
+        let t = i.to_f64() / RATE
+        while k + 2u64 < keys.len && t > keys[k + 1u64].0 { k += 1u64 }
+        let (t0, g0, v0) = keys[k]
+        let (t1, g1, v1) = keys[std.num.min<u64>(k + 1u64, keys.len - 1u64)]
+        let u = if t1 > t0 { audio.clamp_f64((t - t0) / (t1 - t0), 0.0, 1.0) } else { 0.0 }
+        let g = loud(g0 + (g1 - g0) * u)
+        let (l, r) = audio.sinc8_stereo(s.clips[c].samples.view_of(), frames, at)
+        at += v0 + (v1 - v0) * u
+        let q = i * 2u64
+        if q + 1u64 < d.near.samples.len() {
+            d.near.samples[q] += (l.to_f64() * g).to_f32()
+            d.near.samples[q + 1u64] += (r.to_f64() * g).to_f32()
+            d.hall.samples[q] += (l.to_f64() * g * hall).to_f32()
+            d.hall.samples[q + 1u64] += (r.to_f64() * g * hall).to_f32()
+        }
+    }
+}
+
+/// The typewriter under each caption.
+priv fn type_captions(mut d: Desk, s: Shelf) {
+    for i in 0u32..3u32 {
+        let (take, from, _, big, small) = caption(i)
+        let t0 = (shot_start(take) + from).to_f64()
+        let pause = big.len.to_f64() / TYPE_SPEED.to_f64() + 0.22
+        for line in 0u32..2u32 {
+            let text = if line == 0u32 { big } else { small }
+            let at = if line == 0u32 { t0 } else { t0 + pause }
+            for k in 0u64..text.len {
+                let q = i * 100u32 + line * 40u32 + k.to_u32()
+                let space = text[k..k + 1u64] == " "
+                let db = (if space { -27.0 } else { -20.0 }) + 2.0 * jolt(q, 5u32).to_f64()
+                hit(mut d, s, "key", Cue { t: at + k.to_f64() / TYPE_SPEED.to_f64(), db, pan: -0.30, pitch: (if space { 0.70 } else { 1.0 }) * (1.0 + 0.05 * jolt(q, 6u32)).to_f64(), room: -16.0 })
+                hit(mut d, s, "wood_2", Cue { t: at + k.to_f64() / TYPE_SPEED.to_f64(), db: db - 6.0, pan: -0.30, pitch: 1.3, room: -16.0 })
+            }
+        }
+    }
+}
+
+/// The garden: always there, except when something explodes.
+priv fn garden(mut d: Desk, s: Shelf) {
+    play(mut d, s, "sparrows", 0.0, 6.80, 6.9, [(0.0, -20.0, 1.0), (1.0, -17.0, 1.0), (5.2, -18.0, 1.0), (6.70, -20.0, 1.0), (6.79, -60.0, 1.0)], 0.02)
+    // They come back one at a time, and stop again at the first loud noise.
+    play(mut d, s, "thrush", 47.52, 50.50, 0.0, [(47.52, 1.0, 1.0), (50.5, 1.0, 1.0)], 0.10)
+    play(mut d, s, "sparrows", 48.6, 53.05, 14.2, [(48.6, -40.0, 1.0), (50.2, -16.0, 1.0), (52.88, -14.0, 1.0), (53.0, -44.0, 1.0), (53.05, -44.0, 1.0)], 0.04)
+    play(mut d, s, "sparrows", 53.05, 58.667, 3.2, [(53.05, -44.0, 1.0), (54.2, -34.0, 1.0), (56.0, -25.0, 1.0), (58.60, -20.0, 1.0), (58.66, -60.0, 1.0)], 0.04)
+    play(mut d, s, "sparrows", 58.667, 60.67, 6.9, [(58.667, -17.0, 1.0), (60.60, -17.0, 1.0), (60.66, -60.0, 1.0)], 0.02)
+}
+
+/// Everything the camera sees, heard.
+priv fn foley(mut d: Desk, s: Shelf) {
+    type_captions(mut d, s)
+    // The last egg stirs in its cup.
+    muffled(mut d, s, 4.15, -13.0, 0.10, 1u32)
+    muffled(mut d, s, 4.75, -11.0, 0.10, 2u32)
+
+    // The burner: three dry sparks, then the ring catches.
+    for (t, db) in [(5.795f64, -9.0f64), (6.170, -8.0), (6.587, -8.0)] {
+        hit(mut d, s, "click_1", Cue { t, db: db - 3.0, pan: 0.15, pitch: 1.35, room: -12.0 })
+        hit(mut d, s, "click_0", Cue { t: t + 0.004, db: db - 7.0, pan: 0.15, pitch: 1.9, room: -14.0 })
+        blow(mut d, [Gust { t: t - 0.002, db: -60.0, lo: 3000.0, hi: 12000.0, pan: 0.15 }, Gust { t: t + 0.003, db: db - 1.0, lo: 3000.0, hi: 12000.0, pan: 0.15 }, Gust { t: t + 0.030, db: -60.0, lo: 4500.0, hi: 12000.0, pan: 0.15 }], 0.0, 10.0, 0.2)
+    }
+    boom(mut d, 6.690, 105.0, 46.0, 0.09, 0.55, -6.0, 0.030, 1.4)
+    blow(mut d, [
+        Gust { t: 6.660, db: -60.0, lo: 70.0, hi: 500.0, pan: 0.1 }, Gust { t: 6.725, db: -5.0, lo: 70.0, hi: 2600.0, pan: 0.1 }, Gust { t: 6.86, db: -14.0, lo: 90.0, hi: 1800.0, pan: 0.1 }
+        Gust { t: 7.20, db: -26.0, lo: 180.0, hi: 3000.0, pan: 0.1 }, Gust { t: 7.60, db: -31.0, lo: 260.0, hi: 5200.0, pan: 0.1 }, Gust { t: 8.46, db: -31.0, lo: 260.0, hi: 5200.0, pan: 0.1 }, Gust { t: 8.60, db: -47.0, lo: 260.0, hi: 4200.0, pan: 0.4 }
+        Gust { t: 13.20, db: -47.0, lo: 260.0, hi: 4200.0, pan: 0.4 }, Gust { t: 13.60, db: -62.0, lo: 260.0, hi: 3000.0, pan: 0.4 }
+    ], 1.5, 17.0, 0.12)
+    chatter(mut d, s, 6.74, 8.38, 13.0, -14.0, -21.0, -0.15, 11u32, true)
+
+    // Escape: rocking up the courage, a hop over the edge, first steps.
+    muffled(mut d, s, 9.04, -17.0, 0.0, 3u32)
+    muffled(mut d, s, 9.3325, -15.0, 0.0, 4u32)
+    muffled(mut d, s, 9.625, -13.0, 0.0, 5u32)
+    muffled(mut d, s, 9.9175, -11.0, 0.0, 6u32)
+    hit(mut d, s, "paper_0", Cue { t: 9.93, db: -20.0, pitch: 1.2 })
+    muffled(mut d, s, 10.17, -10.0, 0.0, 8u32)
+    blow(mut d, [Gust { t: 10.17, db: -60.0, lo: 400.0, hi: 1200.0 }, Gust { t: 10.42, db: -25.0, lo: 500.0, hi: 3200.0 }, Gust { t: 10.74, db: -60.0, lo: 400.0, hi: 1500.0 }], 0.0, 10.0, 0.2)
+    tok(mut d, s, 10.755, -5.0, 0.05, 0u32)
+    tok(mut d, s, 10.885, -15.0, 0.05, 3u32)
+    tok(mut d, s, 10.955, -21.0, 0.05, 6u32)
+    let walk: [f64; 6] = [11.34, 11.6325, 11.925, 12.51, 12.8025, 13.095]
+    for k in 0u64..6u64 { tok(mut d, s, walk[k], -9.0, 0.02 - 0.03 * k.to_f64(), k.to_u32() + 10u32) }
+
+    // Blade: eight steps, then it meets itself in the steel.
+    for k in 0u32..8u32 { tok(mut d, s, 13.68 + k.to_f64() * 0.2925, -10.0 + 0.3 * k.to_f64(), 0.30 - 0.055 * k.to_f64(), k + 20u32) }
+    strike(mut d, 16.02, [(4310.0, -3.0, 1.5), (5480.0, 0.0, 1.9), (7230.0, -4.0, 1.3), (9120.0, -8.0, 0.9), (11050.0, -13.0, 0.6)], -23.0, -0.25, 0.060, 0.5)
+    hit(mut d, s, "ting", Cue { t: 16.05, db: -21.0, pan: -0.25, pitch: 0.86, room: -6.0 })
+    chatter(mut d, s, 16.47, 17.08, 17.0, -20.0, -14.0, 0.0, 31u32, false)
+    let back: [f64; 7] = [17.19, 17.34, 17.4825, 17.6325, 17.775, 17.925, 18.0675]
+    for k in 0u64..7u64 { tok(mut d, s, back[k], -10.0 + 0.4 * k.to_f64(), 0.05 + 0.03 * k.to_f64(), k.to_u32() + 30u32) }
+
+    // Bonk. Something heavy above it starts to think.
+    hit(mut d, s, "bonk_0", Cue { t: 18.36, db: -2.0, pan: 0.05, pitch: 0.92, room: -9.0 })
+    hit(mut d, s, "bonk_1", Cue { t: 18.36, db: -6.0, pan: 0.05, pitch: 0.80, room: -9.0 })
+    tok(mut d, s, 18.362, -6.0, 0.05, 2u32)
+    hit(mut d, s, "paper_1", Cue { t: 18.44, db: -15.0, pan: -0.05, pitch: 0.8 })
+    hit(mut d, s, "creak_0", Cue { t: 18.86, db: -7.0, pan: -0.10, pitch: 0.62, room: -10.0 })
+    hit(mut d, s, "creak_1", Cue { t: 19.72, db: -4.0, pan: -0.12, pitch: 0.50, room: -9.0 })
+    hit(mut d, s, "paper_0", Cue { t: 20.16, db: -10.0, pan: -0.12, pitch: 0.75 })
+    blow(mut d, [Gust { t: 20.20, db: -60.0, lo: 60.0, hi: 200.0, pan: -0.15 }, Gust { t: 20.90, db: -24.0, lo: 70.0, hi: 500.0, pan: -0.10 }, Gust { t: 21.44, db: -9.0, lo: 90.0, hi: 2100.0 }, Gust { t: 21.535, db: -14.0, lo: 120.0, hi: 2600.0 }, Gust { t: 21.56, db: -60.0, lo: 120.0, hi: 2600.0 }], 1.0, 23.0, 0.15)
+
+    // Two kilos of flour from a height.
+    boom(mut d, 21.525, 92.0, 38.0, 0.14, 1.30, 0.5, 0.006, 2.2)
+    hit(mut d, s, "thud_0", Cue { t: 21.53, db: 0.0, pitch: 0.70, room: -10.0 })
+    hit(mut d, s, "cannon_0", Cue { t: 21.53, db: -4.0, pan: -0.1, pitch: 0.62, room: -8.0 })
+    hit(mut d, s, "slam_0", Cue { t: 21.53, db: -5.0, pan: 0.1, pitch: 0.80, room: -9.0 })
+    hit(mut d, s, "paper_1", Cue { t: 21.535, db: -4.0, pan: -0.1, pitch: 0.60 })
+    hit(mut d, s, "dishes_1", Cue { t: 21.565, db: -9.0, pan: 0.35, pitch: 0.90, room: -8.0 })
+    hit(mut d, s, "plate_1", Cue { t: 21.60, db: -9.0, pan: 0.45, pitch: 1.0, room: -9.0 })
+    hit(mut d, s, "dishes_2", Cue { t: 21.71, db: -13.0, pan: 0.30, pitch: 1.05, room: -9.0 })
+    blow(mut d, [Gust { t: 21.525, db: -60.0, lo: 90.0, hi: 3000.0 }, Gust { t: 21.56, db: 0.0, lo: 110.0, hi: 7000.0 }, Gust { t: 21.75, db: -9.0, lo: 90.0, hi: 3200.0 }, Gust { t: 22.6, db: -22.0, lo: 80.0, hi: 1800.0 }, Gust { t: 23.4, db: -60.0, lo: 80.0, hi: 1500.0 }], 1.5, 31.0, 0.2)
+    tok(mut d, s, 21.87, -9.0, 0.10, 1u32)
+    tok(mut d, s, 22.02, -14.0, 0.12, 4u32)
+
+    // The wave. A body, a hiss on top, and it slows down as the air goes thick.
+    blow(mut d, [
+        Gust { t: 21.60, db: -40.0, lo: 34.0, hi: 150.0 }, Gust { t: 22.6, db: -11.0, lo: 34.0, hi: 190.0 }, Gust { t: 24.0, db: -8.0, lo: 34.0, hi: 210.0 }, Gust { t: 25.66, db: -7.0, lo: 34.0, hi: 230.0 }
+        Gust { t: 27.2, db: -5.5, lo: 34.0, hi: 260.0 }, Gust { t: 28.4, db: -5.0, lo: 34.0, hi: 260.0 }, Gust { t: 29.1, db: -12.0, lo: 30.0, hi: 140.0 }, Gust { t: 29.75, db: -36.0, lo: 28.0, hi: 60.0 }
+    ], 3.5, 9.0, 0.10)
+    blow(mut d, [
+        Gust { t: 21.70, db: -46.0, lo: 500.0, hi: 2600.0, pan: -0.2 }, Gust { t: 23.0, db: -26.0, lo: 700.0, hi: 4200.0, pan: -0.2 }, Gust { t: 25.4, db: -22.0, lo: 700.0, hi: 5200.0, pan: -0.1 }
+        Gust { t: 27.6, db: -18.0, lo: 600.0, hi: 6200.0 }, Gust { t: 28.5, db: -18.0, lo: 500.0, hi: 6200.0 }, Gust { t: 29.2, db: -28.0, lo: 260.0, hi: 1500.0 }, Gust { t: 29.8, db: -52.0, lo: 160.0, hi: 500.0 }
+    ], 2.5, 13.0, 0.10)
+    hit(mut d, s, "thunder", Cue { t: 22.95, db: -8.0, pitch: 0.80, room: -20.0 })
+
+    // The egg, rolling for its life.
+    let q: u32 = 0
+    let t = 22.10f64
+    while t < 28.36 {
+        let up = (t > 23.36 && t < 23.59) || (t > 24.58 && t < 24.83) || (t > 26.24 && t < 26.52) || (t > 27.36 && t < 27.57)
+        if !up {
+            let turn = 0.5 + 0.5 * std.f64.sin(std.f64.TAU * 5.6 * t)
+            let db = -25.0 + 8.0 * turn + 3.0 * jolt(77u32, q).to_f64()
+            hit(mut d, s, woods(q), Cue { t, db, pan: 0.10, pitch: 1.75 + 0.35 * turn, room: -18.0 })
+            tick(mut d, t, 2900.0 + 700.0 * turn, db - 7.0, 0.10)
+        }
+        t += 0.040 + 0.016 * dice(78u32, q).to_f64()
+        q += 1u32
+    }
+    for (at, db, n) in [(23.59f64, -7.0f64, 1u32), (24.83, -7.0, 2u32), (26.52, -7.0, 3u32), (27.57, -7.0, 4u32)] { tok(mut d, s, at, db, 0.08, n) }
+    // Through its own relatives.
+    hit(mut d, s, "crunch_0", Cue { t: 26.43, db: -8.0, pan: 0.15, pitch: 1.20 })
+    hit(mut d, s, "crack_1", Cue { t: 26.50, db: -8.0, pan: 0.10, pitch: 1.0 })
+    hit(mut d, s, "crunch_1", Cue { t: 26.69, db: -9.0, pan: 0.20, pitch: 1.25 })
+    patter(mut d, 26.44, 0.8, 26u32, -14.0, 0.15, 0.35, 41u32)
+    hit(mut d, s, "wire_0", Cue { t: 26.65, db: -9.0, pan: 0.30, pitch: 0.90, room: -9.0 })
+    hit(mut d, s, "dishes_0", Cue { t: 27.02, db: -9.0, pan: 0.35, pitch: 0.95, room: -9.0 })
+    hit(mut d, s, "wire_1", Cue { t: 27.12, db: -10.0, pan: 0.35, pitch: 0.80, room: -9.0 })
+    hit(mut d, s, "plate_0", Cue { t: 27.14, db: -9.0, pan: 0.30, pitch: 0.90, room: -9.0 })
+    hit(mut d, s, "thud_2", Cue { t: 27.31, db: -6.0, pan: 0.10, pitch: 0.90 })
+    hit(mut d, s, "paper_1", Cue { t: 27.31, db: -8.0, pan: 0.10, pitch: 0.90 })
+
+    // Skid: up the step, and all eleven grams of brakes.
+    tok(mut d, s, 28.38, -8.0, 0.0, 5u32)
+    tok(mut d, s, 28.54, -6.0, 0.05, 2u32)
+    hit(mut d, s, "squeak_0", Cue { t: 28.90, db: -9.0, pan: 0.08, pitch: 1.55, room: -9.0 })
+    blow(mut d, [Gust { t: 28.56, db: -60.0, lo: 1500.0, hi: 5000.0 }, Gust { t: 28.68, db: -20.0, lo: 1700.0, hi: 6500.0 }, Gust { t: 28.95, db: -22.0, lo: 1200.0, hi: 4600.0 }, Gust { t: 29.14, db: -60.0, lo: 900.0, hi: 3200.0 }], 4.0, 47.0, 0.2)
+
+    // Halt: one flame, and a kitchen full of flour hanging in the air.
+    blow(mut d, [
+        Gust { t: 28.6, db: -60.0, lo: 240.0, hi: 3500.0, pan: 0.1 }, Gust { t: 29.9, db: -25.0, lo: 220.0, hi: 4600.0, pan: 0.1 }, Gust { t: 32.05, db: -25.0, lo: 220.0, hi: 4600.0, pan: 0.1 }, Gust { t: 32.12, db: -28.0, lo: 220.0, hi: 3900.0, pan: 0.2 }
+        Gust { t: 33.55, db: -27.0, lo: 220.0, hi: 3900.0, pan: 0.2 }, Gust { t: 33.62, db: -20.0, lo: 170.0, hi: 5800.0 }, Gust { t: 35.22, db: -19.0, lo: 170.0, hi: 5800.0 }, Gust { t: 35.28, db: -27.0, lo: 220.0, hi: 4600.0 }, Gust { t: 36.74, db: -24.0, lo: 220.0, hi: 4600.0 }, Gust { t: 36.80, db: -60.0, lo: 240.0, hi: 4200.0 }
+    ], 1.6, 19.0, 0.12)
+    for (at, db) in [(30.58f64, -14.0f64), (31.28, -13.0), (35.60, -13.0)] {
+        blow(mut d, [Gust { t: at - 0.02, db: -60.0, lo: 1300.0, hi: 3800.0 }, Gust { t: at + 0.05, db: db - 6.0, lo: 1600.0, hi: 5200.0 }, Gust { t: at + 0.20, db: -60.0, lo: 1100.0, hi: 3500.0 }], 5.0, 60.0, 0.3)
+        tok(mut d, s, at + 0.13, db + 2.0, 0.0, 7u32)
+    }
+    chatter(mut d, s, 32.10, 33.56, 15.0, -17.0, -8.0, 0.0, 51u32, false)
+    // Grains of flour finding the flame.
+    for (at, db) in [(34.493f64, -10.0f64), (34.826, -8.0), (34.993, -6.0)] {
+        hit(mut d, s, "crack_1", Cue { t: at, db: db - 4.0, pan: 0.05, pitch: 1.7, room: -9.0 })
+        blow(mut d, [Gust { t: at - 0.002, db: -60.0, lo: 2200.0, hi: 12000.0 }, Gust { t: at + 0.004, db, lo: 2200.0, hi: 12000.0 }, Gust { t: at + 0.05, db: db - 16.0, lo: 1200.0, hi: 7000.0 }, Gust { t: at + 0.16, db: -60.0, lo: 700.0, hi: 3000.0 }], 6.0, 120.0, 0.35)
+    }
+
+    // The flour goes off.
+    blow(mut d, [
+        Gust { t: 36.72, db: -60.0, lo: 60.0, hi: 300.0 }, Gust { t: 36.90, db: -12.0, lo: 60.0, hi: 900.0 }, Gust { t: 37.09, db: 2.0, lo: 50.0, hi: 6500.0 }, Gust { t: 37.24, db: 3.0, lo: 40.0, hi: 5200.0 }, Gust { t: 37.70, db: -4.0, lo: 36.0, hi: 1500.0 }
+        Gust { t: 38.6, db: -13.0, lo: 34.0, hi: 420.0 }, Gust { t: 40.0, db: -22.0, lo: 32.0, hi: 210.0 }, Gust { t: 42.0, db: -60.0, lo: 30.0, hi: 120.0 }
+    ], 2.0, 21.0, 0.10)
+    boom(mut d, 37.06, 78.0, 29.0, 0.32, 2.6, 2.0, 0.020, 3.0)
+    boom(mut d, 37.06, 150.0, 52.0, 0.10, 0.7, -3.0, 0.004, 2.0)
+    hit(mut d, s, "cannon_1", Cue { t: 37.08, db: -1.0, pan: -0.1, pitch: 0.70, room: -8.0 })
+    hit(mut d, s, "cannon_0", Cue { t: 37.11, db: -3.0, pan: 0.1, pitch: 0.50, room: -8.0 })
+    hit(mut d, s, "thunder", Cue { t: 37.10, db: -4.0, pitch: 0.70, room: -14.0 })
+    hit(mut d, s, "dishes_1", Cue { t: 37.22, db: -14.0, pan: -0.5, pitch: 0.80, room: -8.0 })
+    hit(mut d, s, "slam_1", Cue { t: 37.16, db: -8.0, pan: 0.5, pitch: 0.70, room: -8.0 })
+    // Flight: things go by, slowly.
+    for (at, db, p0, p1) in [(39.95f64, -27.0f64, -0.7f64, 0.6f64), (40.95, -25.0, 0.6, -0.7), (41.75, -28.0, -0.5, 0.7)] {
+        blow(mut d, [Gust { t: at - 0.55, db: -60.0, lo: 120.0, hi: 300.0, pan: p0 }, Gust { t: at, db, lo: 140.0, hi: 900.0, pan: (p0 + p1) * 0.5 }, Gust { t: at + 0.60, db: -60.0, lo: 110.0, hi: 260.0, pan: p1 }], 1.0, 11.0, 0.4)
+    }
+    blow(mut d, [Gust { t: 42.1, db: -60.0, lo: 260.0, hi: 900.0 }, Gust { t: 43.2, db: -34.0, lo: 320.0, hi: 1500.0 }, Gust { t: 44.30, db: -24.0, lo: 420.0, hi: 2600.0 }, Gust { t: 44.53, db: -60.0, lo: 500.0, hi: 2600.0 }], 2.0, 7.0, 0.3)
+
+    // Pomf.
+    boom(mut d, 44.538, 120.0, 58.0, 0.06, 0.32, -9.0, 0.012, 1.2)
+    hit(mut d, s, "thud_1", Cue { t: 44.545, db: -10.0, pitch: 0.62, room: -14.0 })
+    hit(mut d, s, "snow_0", Cue { t: 44.55, db: -12.0, pitch: 0.80, room: -16.0 })
+    blow(mut d, [Gust { t: 44.53, db: -60.0, lo: 160.0, hi: 900.0 }, Gust { t: 44.57, db: -13.0, lo: 180.0, hi: 2400.0 }, Gust { t: 44.80, db: -30.0, lo: 300.0, hi: 3500.0 }, Gust { t: 45.4, db: -43.0, lo: 1500.0, hi: 7500.0 }, Gust { t: 46.9, db: -62.0, lo: 2500.0, hi: 9000.0 }], 1.0, 9.0, 0.08)
+    hit(mut d, s, "snow_1", Cue { t: 44.78, db: -20.0, pitch: 0.95, room: -18.0 })
+    hit(mut d, s, "snow_2", Cue { t: 44.92, db: -26.0, pitch: 1.05, room: -18.0 })
+    // Somewhere off screen a lid is still deciding.
+    lid(mut d, s, 45.18, 47.10, -14.0)
+
+    // Hatch.
+    tok(mut d, s, 49.017, -11.0, 0.0, 12u32)
+    tick(mut d, 49.14, 3100.0, -22.0, 0.0)
+    tick(mut d, 49.27, 3300.0, -25.0, 0.0)
+    for (at, db, name) in [(49.717f64, -4.0f64, "crack_3"), (50.367, -3.0, "crack_1")] {
+        hit(mut d, s, name, Cue { t: at, db, pitch: 1.05, room: -12.0 })
+        tick(mut d, at, 4100.0, db - 7.0, 0.0)
+        tick(mut d, at + 0.028, 5200.0, db - 11.0, 0.05)
+        patter(mut d, at + 0.03, 0.30, 7u32, db - 14.0, 0.0, 0.25, (at * 10.0).to_u32())
+    }
+    hit(mut d, s, "squeak_1", Cue { t: 50.93, db: -14.0, pitch: 1.9, room: -12.0 })
+    blow(mut d, [Gust { t: 50.90, db: -60.0, lo: 1800.0, hi: 6000.0 }, Gust { t: 51.05, db: -24.0, lo: 2200.0, hi: 7500.0 }, Gust { t: 51.35, db: -60.0, lo: 1600.0, hi: 6000.0 }], 7.0, 55.0, 0.2)
+    tok(mut d, s, 52.40, -9.0, 0.0, 14u32)
+    tick(mut d, 52.45, 3900.0, -19.0, 0.0)
+    hit(mut d, s, "pop_0", Cue { t: 52.917, db: 0.0, pitch: 1.15, room: -10.0 })
+    hit(mut d, s, "crack_0", Cue { t: 52.919, db: -3.0, pitch: 1.20, room: -11.0 })
+    hit(mut d, s, "chips_0", Cue { t: 52.96, db: -9.0, pan: 0.2, pitch: 1.15, room: -12.0 })
+    patter(mut d, 52.95, 0.85, 22u32, -11.0, 0.0, 0.55, 61u32)
+    // A small wet head looks left, looks right, and looks at us. Later it reads its caption.
+    for (at, db, pan) in [(51.40f64, -33.0f64, -0.10f64), (51.86, -32.0, 0.10), (53.62, -25.0, -0.15), (54.18, -24.0, 0.15), (54.73, -27.0, 0.0), (56.60, -29.0, -0.12), (57.43, -29.0, 0.05)] {
+        blow(mut d, [Gust { t: at - 0.02, db: -60.0, lo: 900.0, hi: 5000.0, pan }, Gust { t: at + 0.05, db, lo: 1200.0, hi: 7500.0, pan: pan * 0.5 }, Gust { t: at + 0.11, db: db - 5.0, lo: 1000.0, hi: 6000.0, pan: pan * -0.5 }, Gust { t: at + 0.21, db: -60.0, lo: 800.0, hi: 4000.0, pan: pan * -1.0 }], 5.0, 45.0, 0.25)
+        tick(mut d, at + 0.13, 4600.0 + 900.0 * pan, db - 2.0, pan * -1.0)
+    }
+    peep(mut d, s, 1u32, 55.037, -7.0, 1.00, 0.0)
+    peep(mut d, s, 2u32, 55.437, -8.0, 1.04, 0.0)
+    // Its hat slips.
+    tick(mut d, 57.977, 3700.0, -16.0, 0.05)
+    tick(mut d, 58.06, 4300.0, -22.0, 0.05)
+
+    // Monday.
+    peep(mut d, s, 0u32, 59.217, -8.0, 1.0, -0.20)
+    peep(mut d, s, 1u32, 59.617, -8.0, 1.05, -0.20)
+    for (at, db, pan) in [(59.967f64, -11.0f64, 0.25f64), (60.617, -9.0, -0.1), (60.787, -8.0, 0.35)] {
+        muffled(mut d, s, at, db - 5.0, pan, (at * 7.0).to_u32())
+        hit(mut d, s, "crack_3", Cue { t: at, db: db - 5.0, pan: pan.to_f32(), pitch: 1.35, room: -12.0 })
+        tick(mut d, at, 4400.0, db - 8.0, pan)
+    }
+    for k in 0u32..5u32 { chatter(mut d, s, 61.417 + 0.02 * k.to_f64(), 63.15, 10.0 + 1.7 * k.to_f64(), -25.0, -11.0, -0.6 + 0.3 * k.to_f64(), 200u32 + k * 60u32, k % 2u32 == 0u32) }
+
+    // And in the shop.
+    for (at, db) in [(64.587f64, -9.0f64), (64.807, -8.0), (65.307, -5.0)] {
+        muffled(mut d, s, at, db, 0.0, (at * 9.0).to_u32())
+        hit(mut d, s, "thud_2", Cue { t: at, db: db - 5.0, pitch: 1.2, room: -14.0 })
+    }
+    // The last hop is high enough to hear the box come down.
+    hit(mut d, s, "thud_2", Cue { t: 65.477, db: -14.0, pitch: 1.55, room: -14.0 })
+    peep(mut d, s, 2u32, 65.58, -23.0, 0.97, 0.0)
+}
+
+/// One cheep.
+priv fn peep(mut d: Desk, s: Shelf, n: u32, t: f64, db: f64, pitch: f64, pan: f32) {
+    hit(mut d, s, "peep_$n", Cue { t, db, pan, pitch, room: -10.0 })
+}
+
+/// A saucepan lid spinning down: every turn is quicker and flatter than the last.
+priv fn lid(mut d: Desk, s: Shelf, from: f64, to: f64, db: f64) {
+    let t = from
+    let k: u32 = 0
+    while t < to {
+        let left = (to - t) / (to - from)
+        let gap = 0.020 + 0.235 * std.f64.pow(left, 0.62)
+        let g = db + 2.0 * jolt(91u32, k).to_f64() - 7.0 * (1.0 - left)
+        hit(mut d, s, if k % 2u32 == 0u32 { "tin" } else { "pan" }, Cue { t, db: g - (if k % 2u32 == 0u32 { 0.0 } else { 5.0 }), pan: 0.62, pitch: 1.25 + 0.55 * (1.0 - left), room: -4.0 })
+        strike(mut d, t, [(1240.0, 0.0, 0.20), (2170.0, -4.0, 0.15), (3390.0, -8.0, 0.10)], g - 15.0, 0.62, 0.001, 0.7)
+        t += gap
+        k += 1u32
+    }
+    hit(mut d, s, "tin", Cue { t: to + 0.03, db: db - 3.0, pan: 0.62, pitch: 1.0, room: -4.0 })
+}
+
+/// The two recordings, cut so that their own beats fall on the film's.
+priv fn score(mut d: Desk, s: Shelf) {
+    // Grieg, "Morning Mood": a lovely Sunday, until the burner lights.
+    play(mut d, s, "morning", 0.0, 6.76, 0.40, [(0.0, 9.5, 1.0), (6.69, 9.5, 1.0), (6.76, -60.0, 1.0)], 0.0)
+    // "In the Hall of the Mountain King": sneaking, and dead silence on the bonk.
+    play(mut d, s, "creep", 8.50, 18.42, 1.02, [(8.50, 13.0, 1.0), (12.0, 13.0, 1.0), (16.6, 14.0, 1.0), (18.35, 14.0, 1.0), (18.40, -60.0, 1.0)], 0.05)
+    // The same tune at full tilt, which stops like a record when time does.
+    play(mut d, s, "storm", 21.53, 29.62, 1.33, [(21.53, -1.5, 1.0), (28.86, -1.5, 1.0), (29.45, -6.0, 0.18), (29.60, -60.0, 0.02)], 0.03)
+    // A drum roll nobody asked for.
+    play(mut d, s, "finish", 35.26, 36.80, 1.06, [(35.26, -26.0, 1.0), (36.40, -9.0, 1.0), (36.74, -5.0, 1.0), (36.80, -60.0, 1.0)], 0.0)
+    // Morning again, for a sky full of breakfast.
+    play(mut d, s, "swell", 37.35, 44.60, 1.07, [(37.35, -14.0, 1.0), (38.4, 0.5, 1.0), (43.8, 2.0, 1.0), (44.50, 2.0, 1.0), (44.56, -60.0, 1.0)], 0.04)
+    play(mut d, s, "morning", 58.667, 60.67, 0.40, [(58.667, 9.0, 1.0), (60.60, 9.0, 1.0), (60.66, -60.0, 1.0)], 0.0)
+    play(mut d, s, "finish", 61.35, 62.87, 1.06, [(61.35, -24.0, 1.0), (62.55, -6.0, 1.0), (62.81, -2.0, 1.0), (62.86, -60.0, 1.0)], 0.0)
+    play(mut d, s, "finish", 62.840, 66.05, 5.513, [(62.840, -30.0, 1.0), (62.855, 0.0, 1.0), (64.15, 0.0, 1.0), (65.55, -12.0, 1.0), (66.04, -60.0, 1.0)], 0.0)
+}
+
+/// A hand on the fader: up at the start, and up again in the quiet scenes, so that a phone can hear an eggshell. (second, decibels)
+priv const FADER: [(f64, f64); 28] = [
+    (0.0, -60.0), (0.08, 0.0), (7.20, 0.0), (7.70, 6.0), (8.45, 6.0), (8.52, 1.5), (18.30, 0.0), (29.55, 0.0), (29.95, 7.5), (33.50, 6.5), (34.45, 5.0), (35.20, 5.0), (36.00, 4.0), (36.74, 0.0)
+    (44.60, 0.0), (45.05, 9.0), (49.00, 9.0), (52.80, 7.0), (54.90, 7.0), (55.02, 3.5), (55.80, 3.5), (56.20, 7.0), (58.65, 7.0), (58.67, 0.0), (60.85, 2.0), (62.05, 3.0), (62.75, 0.0), (64.35, 7.0)
+]
+
+priv fn ride(mut t: audio.sfx.Track) {
+    let k: u64 = 0
+    for i in 0u64..t.samples.len() / 2u64 {
+        let s = i.to_f64() / RATE
+        while k + 2u64 < FADER.len && s > FADER[k + 1u64].0 { k += 1u64 }
+        let (t0, a) = FADER[k]
+        let (t1, b) = FADER[k + 1u64]
+        let g = loud(a + (b - a) * audio.clamp_f64((s - t0) / (t1 - t0), 0.0, 1.0)).to_f32()
+        t.samples[i * 2u64] *= g
+        t.samples[i * 2u64 + 1u64] *= g
+    }
+}
+
+/// The finished mix, mastered once.
+priv fn soundtrack() -> audio.Buffer needs { std.sys.Fs } fails { bloodshot.Error } {
+    let s = fill_shelf()?
+    let long = film_frames().to_u64() * 1_000_000_000u64 / 24u64
+    let d = Desk {
+        near: audio.sfx.Track.new(long, 48000u32), room: audio.sfx.Track.new(long, 48000u32), hall: audio.sfx.Track.new(long, 48000u32)
+        dice: 0x9E37_79B9_7F4A_7C15u64
+    }
+    garden(mut d, s)
+    foley(mut d, s)
+    score(mut d, s)
+    ride(mut d.near)
+    ride(mut d.room)
+    let kitchen = bloodshot.run_fdn_interleaved(d.room.samples.view_of(), 48000u32, bloodshot.AuxReverbConfig { decay_s: 0.55, predelay_ms: 7.0, damp: 0.52, size: 0.55, early_level: 0.45, input_hpf_hz: 160.0 }, false)
+    let hall = bloodshot.run_fdn_interleaved(d.hall.samples.view_of(), 48000u32, bloodshot.AuxReverbConfig { decay_s: 2.2, predelay_ms: 28.0, damp: 0.50, input_hpf_hz: 120.0 }, false)
+    d.near.mix_buffer(kitchen, 0u64, 0.0)
+    d.near.mix_buffer(hall, 0u64, 0.0)
+    (move d).near.master_clean(-15.5, -1.3)
+}

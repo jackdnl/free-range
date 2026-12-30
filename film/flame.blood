@@ -1,0 +1,172 @@
+/// Light you can see through: the blue crown of the gas burner, and the baked flour clouds.
+namespace bloodshot.free_range
+
+/// A box of voxels and how light crosses it.
+priv struct Cloud { hull: bloodshot.MeshId, mat: bloodshot.Material3D }
+
+priv const FLAME_N: u32 = 104
+priv const FLAME_NY: u32 = 52
+priv const FLAME_HALF: f32 = 0.066
+priv const FLAME_TALL: f32 = 0.062
+
+/// Brightness of the flame crown. `x` and `z` from the burner's middle, `y` from the ports up. `age` seconds since it was lit, `t` for its flicker.
+priv fn crown(n: bloodshot.Noise, x: f32, y: f32, z: f32, age: f32, t: f32) -> f32 {
+    let rho = std.f32.sqrt(x * x + z * z)
+    if rho < 0.024 || rho > 0.065 || y < -0.0015 { return 0.0 }
+    let ports: f32 = 40.0
+    let a = std.f32.atan2(z, x) / TAU + 1.0
+    let port = std.f32.round(a * ports)
+    let off = (a - port / ports) * TAU * rho
+    let id = port - ports * std.f32.floor(port / ports)
+    // The fire runs round the ring both ways from the spark at half a turn.
+    let far = std.f32.abs(id / ports - 0.5) * 2.0
+    let lit = age - 0.055 - 0.16 * far
+    if lit <= 0.0 { return 0.0 }
+    let burst = 1.0 + 1.35 * std.f32.exp(-lit / 0.14) * (1.0 - std.f32.exp(-lit / 0.018))
+    let flick = 1.0 + 0.10 * n.simplex3(id * 1.7, t * 5.5, 0.0).value + 0.05 * n.simplex3(id * 3.1, t * 13.0, 7.0).value
+    let long = 0.0265 * burst * flick * (0.55 + 0.45 * std.f32.min(lit / 0.03, 1.0))
+    let s = std.f32.max(y, 0.0) / long
+    if s > 1.25 { return 0.0 }
+    let sway = 0.0011 * s * n.simplex3(id * 2.3 + 40.0, t * 7.0, s * 1.3).value
+    let mid = 0.0370 + 0.0168 * std.f32.pow(s, 0.62) * (1.0 - 0.28 * s)
+    let d = std.f32.sqrt((rho - mid) * (rho - mid) + (off + sway) * (off + sway))
+    let cone_wide = 0.0021 * std.f32.sqrt(std.f32.max(1.0 - s / 0.52, 0.0)) + 0.0002
+    // The bright inner cone is a hollow skin; the mantle round it is faint.
+    let skin = (d - cone_wide) / 0.00062
+    let cone = if s < 0.56 { std.f32.exp(-skin * skin) * (1.0 - 0.5 * s) + 0.35 * std.f32.exp(-(d / 0.0013) * (d / 0.0013)) } else { 0.0 }
+    let veil_wide = 0.0042 * std.f32.sqrt(std.f32.max(1.0 - s * 0.80, 0.0)) * (0.75 + 0.5 * s)
+    let veil = std.f32.exp(-(d / veil_wide) * (d / veil_wide)) * (1.0 - soft(0.55, 1.15, s))
+    cone * 1.0 + veil * 0.13
+}
+
+priv fn half_float(mut out: Vec<u8>, x: f32) {
+    // Positive values only.
+    let bits = std.f32.to_bits(std.f32.clamp(x, 0.0, 60000.0))
+    let e = (bits >> 23u32) & 255u32
+    let h = if e < 113u32 { 0u32 } else { ((e - 112u32) << 10u32) | ((bits >> 13u32) & 1023u32) }
+    out.push((h & 255u32).to_u8())
+    out.push((h >> 8u32).to_u8())
+}
+
+priv fn box_hull(mut g: bloodshot.Geometry3D, lo: bloodshot.V3, hi: bloodshot.V3) -> bloodshot.MeshId {
+    let m = bloodshot.Mesh3D {}
+    m.push_box_world_uv(lo, hi, 1.0)
+    g.add(move m)
+}
+
+/// One moment of the burner's flame, `age` seconds after it was lit.
+priv fn blue_flame(mut g: bloodshot.Geometry3D, age: f32, t: f32) -> Cloud fails { bloodshot.Error } {
+    let n = bloodshot.Noise { seed: 3u32 }
+    let raw = Vec.with_capacity<u8>((FLAME_N * FLAME_N * FLAME_NY * 8u32).to_u64())
+    for k in 0u32..FLAME_N {
+        let z = ((k.to_f32() + 0.5) / FLAME_N.to_f32() * 2.0 - 1.0) * FLAME_HALF
+        for j in 0u32..FLAME_NY {
+            let y = (j.to_f32() + 0.5) / FLAME_NY.to_f32() * FLAME_TALL - 0.004
+            for i in 0u32..FLAME_N {
+                let x = ((i.to_f32() + 0.5) / FLAME_N.to_f32() * 2.0 - 1.0) * FLAME_HALF
+                half_float(mut raw, 0.0)
+                half_float(mut raw, 0.0)
+                half_float(mut raw, crown(n, x, y, z, age, t))
+                half_float(mut raw, 1.0)
+            }
+        }
+    }
+    let lo = v(BURNER.x - FLAME_HALF, 0.0218, BURNER.z - FLAME_HALF)
+    let half = v(FLAME_HALF, FLAME_TALL * 0.5, FLAME_HALF)
+    let hi = lo.add(half.mul(2.0))
+    Cloud {
+        hull: box_hull(mut g, lo, hi)
+        mat: bloodshot.Material3D { ior: 1.0, transmission: 1.0, medium: bloodshot.Medium3D {
+            volume: g.volume_bytes((FLAME_N, FLAME_NY, FLAME_N), .Rgba16Float, raw.view_of())?, half_extent: half, center: lo.add(half)
+            majorant: 900.0, emit_color: v(0.055, 0.30, 1.0), emit_scale: 1150.0, max_steps: 1024u32
+        } }
+    }
+}
+
+/// The crown again as forty glowing tongues, for the one shot where a baked cloud already fills the air around the burner.
+priv fn tongues_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for k in 0u32..40u32 {
+        let a = TAU * k.to_f32() / 40.0
+        let long = 0.0245 * (0.90 + 0.20 * dice(91u32, k))
+        let knots: Vec<bloodshot.Sweep3D> = []
+        for i in 0u32..=10u32 {
+            let s = i.to_f32() / 10.0
+            let r = 0.0370 + 0.0168 * std.f32.pow(s, 0.62) * (1.0 - 0.28 * s)
+            let wide = 0.0026 * std.f32.sqrt(std.f32.max(1.0 - s, 0.0)) * (0.8 + 0.6 * s) + 0.00005
+            knots.push(bloodshot.section3d(v(r * std.f32.cos(a), long * s, r * std.f32.sin(a)), wide, wide))
+        }
+        m.sweep(knots.view_of(), v(-std.f32.sin(a), 0.0, std.f32.cos(a)), 10, 2)
+    }
+    m
+}
+
+/// Thin blue fire: most rays pass straight through it.
+priv fn tongues_fire(mut g: bloodshot.Geometry3D) -> bloodshot.Material3D fails { bloodshot.Error } {
+    let raw: Vec<u8> = []
+    for _ in 0u32..16u32 {
+        for _ in 0u32..3u32 { raw.push(46u8) }
+        raw.push(255u8)
+    }
+    bloodshot.Material3D { albedo: grey(0.0), roughness: 1.0, specular_weight: 0.0, emission: v(0.28, 1.25, 4.6), alpha_map: g.image(4u32, 4u32, raw.view_of())? }
+}
+
+priv fn float_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+/// How a baked cloud takes light.
+@derive(Copy)
+priv struct Dust { scatter: f32 = 350.0, glow: f32 = 1250.0, soot: f32 = 1200.0, red: f32 = 0.62, warm: f32 = 0.37, scatters: u32 = 40 }
+
+/// One frame of a baked simulation, straight from the solver's file into the GPU.
+priv fn baked_cloud(mut g: bloodshot.Geometry3D, path: str, d: Dust) -> Cloud needs { std.sys.Fs } fails { bloodshot.Error } {
+    let raw = load(path)?
+    let b = raw.view_of()
+    if b.len < 72u64 { fail broken("$path is not a baked cloud") }
+    let nx = std.bytes.load_u32_le(b, 8u64)
+    let ny = std.bytes.load_u32_le(b, 12u64)
+    let nz = std.bytes.load_u32_le(b, 16u64)
+    let lo = v(float_at(b, 24u64), float_at(b, 28u64), float_at(b, 32u64))
+    let cell = float_at(b, 36u64)
+    let half = v(nx.to_f32(), ny.to_f32(), nz.to_f32()).mul(cell * 0.5)
+    let absorb = v(d.red, 1.0, 1.0 / d.red).mul(d.soot)
+    Cloud {
+        hull: box_hull(mut g, lo, lo.add(half.mul(2.0)))
+        mat: bloodshot.Material3D { ior: 1.0, transmission: 1.0, medium: bloodshot.Medium3D {
+            volume: g.volume_bytes((nx, ny, nz), .Rgba16Float, b[72..raw.len()])?, half_extent: half, center: lo.add(half)
+            majorant: (float_at(b, 40u64) * d.scatter + float_at(b, 44u64) * absorb.z) * 1.001 + 0.01
+            sigma_s_scale: d.scatter, sigma_a_scale: absorb, emit_color: v(1.0, d.warm, d.warm * d.warm * 0.55), emit_scale: d.glow
+            phase_g: 0.62, phase_back_weight: 0.2, phase_back_g: 0.3, light_sampling: true, max_steps: 4096u32, max_scatters: d.scatters
+        } }
+    }
+}
+
+/// Half a frame at 24 frames a second.
+priv const SHUTTER: f32 = 1.0 / 48.0
+
+/// The solver's loose grains at one frame: crumbs of flour, or embers when `hot`.
+priv fn loose(path: str, hot: bool, fine: f32) -> bloodshot.SphereCloud3D needs { std.sys.Fs } fails { bloodshot.Error } {
+    let raw = load(path)?
+    let b = raw.view_of()
+    let out = bloodshot.SphereCloud3D {}
+    for i in 0u64..b.len / 32u64 {
+        let at = i * 32u64
+        let go = v(float_at(b, at + 16u64), float_at(b, at + 20u64), float_at(b, at + 24u64)).mul(SHUTTER)
+        let heat = float_at(b, at + 28u64)
+        let k = i.to_u32()
+        if hot && dice(k, 7u32) > 0.42 { continue }
+        let tint = if hot { v(1.0, 1.0, 1.0).mul(std.f32.clamp(heat, 0.0, 1.0)) } else { v(1.0, 1.0, 1.0) }
+        let mid = v(float_at(b, at), float_at(b, at + 4u64), float_at(b, at + 8u64)).add(go.mul(0.5))
+        let size = float_at(b, at + 12u64) * fine
+        // A crumb big enough to be seen is a few lumps stuck together, never a bead.
+        let lumps: u32 = if hot || size < 0.00034 { 1 } else { 5 }
+        for j in 0u32..lumps {
+            let q = k * 8u32 + j
+            let off = if lumps == 1u32 { grey(0.0) } else { any_direction(q, 11u32).mul(size * (0.34 + 0.42 * dice(q, 12u32))) }
+            out.push_droplet(bloodshot.Droplet {
+                position: mid.add(off), radius: if lumps == 1u32 { size } else { size * (0.40 + 0.34 * dice(q, 13u32)) }, velocity: go
+                stretch: 0.62 + 0.36 * dice(q, 3u32), axis: .Some(any_direction(q, 5u32)), tint
+            })
+        }
+    }
+    out
+}
