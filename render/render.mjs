@@ -43,3 +43,4 @@ for (const shot of order) {
   }
 }
 console.log('finished', failed ? `${failed} chunks failed` : 'clean')
+if (failed) process.exitCode = 1
